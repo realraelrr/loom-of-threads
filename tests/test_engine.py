@@ -1,13 +1,16 @@
 from contextlib import closing
 from pathlib import Path
+import json
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from knowledge_archive.core.store import Store, digest
 from knowledge_archive.core.model import validate, pending
-from knowledge_archive.core.build import build
+from knowledge_archive.core.build import build, record_file
 from knowledge_archive.adapters.x.content import inline, asset
 
 
@@ -70,6 +73,59 @@ class EngineTests(unittest.TestCase):
                 c.execute("SELECT body FROM entries").fetchone()[0], "Source evidence"
             )
         self.assertTrue((self.root / "view/README.md").is_file())
+
+    def test_search_attributes_quote_to_its_source_and_keeps_reading_context(self):
+        parent = self.data["records"]["demo:100"]
+        parent["blocks"].append({"kind": "quote", "record_id": "demo:200"})
+        self.data["records"]["demo:200"] = {
+            **parent,
+            "source_id": "200",
+            "url": "https://example.com/200",
+            "author": {"handle": "quoted"},
+            "title": "",
+            "blocks": [{"kind": "markdown", "text": "A unique quoted passage"}],
+        }
+        self.store.save(self.data)
+        build(self.store)
+
+        repo = Path(__file__).resolve().parents[1]
+        search = repo / "skills/knowledge-search/scripts/search.py"
+        output = subprocess.check_output(
+            [sys.executable, search, "--root", self.root, "unique quoted"], text=True
+        )
+        results = json.loads(output)["results"]
+        self.assertEqual([row["id"] for row in results], ["demo:200"])
+        self.assertEqual(results[0]["author_handle"], "quoted")
+        self.assertEqual(results[0]["entries"], [])
+        view = self.root / "view"
+        self.assertTrue(
+            Path(results[0]["local_file"]).samefile(view / "records" / record_file("demo:200"))
+        )
+        with closing(sqlite3.connect(view / "archive.db")) as db:
+            parent_body = db.execute("SELECT body FROM records WHERE id='demo:100'").fetchone()[0]
+            self.assertEqual(parent_body, "Source evidence")
+            entry_body = db.execute("SELECT body FROM entries WHERE id='100'").fetchone()[0]
+            self.assertIn("> A unique quoted passage", entry_body)
+        for page in (view / "records" / record_file("demo:100"), view / "topics/topic-01.md"):
+            self.assertIn("> A unique quoted passage", page.read_text())
+
+    def test_article_index_and_previous_paths_link_to_the_full_record(self):
+        record = self.data["records"]["demo:100"]
+        record.update(is_document=True, title="A [guide]\n& notes")
+        self.store.save(self.data)
+        view = self.root / "view"
+        filename = record_file("demo:100")
+        bookmark = view / "articles" / filename
+        bookmark.parent.mkdir(parents=True)
+        bookmark.write_text("Previous copy of the full article")
+        build(self.store)
+
+        link = rf"[A \[guide\] &amp; notes](../records/{filename})"
+        self.assertEqual(bookmark.read_text().strip(), link)
+        self.assertIn(link, (view / "articles/README.md").read_text())
+        self.assertIn("Source evidence", (view / "records" / filename).read_text())
+        for page in (view / "README.md", view / "AGENTS.md"):
+            self.assertIn("[文章目录](articles/README.md)", page.read_text())
 
     def test_fixed_view_reuses_unchanged_files_and_removes_obsolete_outputs(self):
         build(self.store)

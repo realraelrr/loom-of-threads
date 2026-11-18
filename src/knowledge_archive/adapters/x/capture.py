@@ -23,6 +23,26 @@ class CaptureError(RuntimeError):
     pass
 
 
+class BrowserUnavailable(CaptureError):
+    """The shared browser connection is unavailable for this run."""
+
+
+def _cli_error(message):
+    if any(marker in message.lower() for marker in (
+        "could not connect to chrome", "chrome is not running", "devtoolsactiveport",
+    )):
+        return BrowserUnavailable(message)
+    return CaptureError(message)
+
+
+def page_ids(client):
+    # This operation targets the browser itself, before any post or collection.
+    try:
+        return {page["id"] for page in client.call("list_pages")["pages"]}
+    except (CaptureError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
+        raise BrowserUnavailable(str(error)) from error
+
+
 def decode_evaluation(result: dict) -> dict:
     message = result.get("message", "")
     prefix = "Script ran on page and returned:\n```json\n"
@@ -50,7 +70,7 @@ class ChromeDevTools:
         )
         self.response_bytes += len(result.stdout.encode("utf-8"))
         if result.returncode:
-            raise CaptureError(
+            raise _cli_error(
                 f"{tool} failed: {(result.stderr or result.stdout)[-1000:]}"
             )
         response = json.loads(result.stdout)
@@ -66,12 +86,12 @@ class ChromeDevTools:
                         detail = (detail + "\n" + block["text"][:1000])[:1000]
                         if len(detail) == 1000:
                             break
-            raise CaptureError(
+            raise _cli_error(
                 f"{tool}: unexpected CLI response type {type(response).__name__}"
                 + (f": {detail.strip()}" if detail else "")
             )
         if response.get("error") or response.get("isError"):
-            raise CaptureError(f"{tool}: {response}")
+            raise _cli_error(f"{tool}: {response}")
         return response
 
     def evaluate(self, page_id: int, script: str) -> dict:
@@ -194,7 +214,7 @@ def _progress(observations: list[dict], selected_id: str, done: set[str], refere
 
 
 def capture_thread(
-    client: ChromeDevTools,
+    client: ChromeDevTools | None,
     selected_id: str,
     output: Path,
     max_pages: int,
@@ -202,7 +222,8 @@ def capture_thread(
     resume: bool = False,
     max_total_scrolls: int = 80,
     max_seconds: int = 900,
-) -> dict:
+) -> dict | None:
+    """With no browser, replay a ready checkpoint or return None if it needs pages."""
     output = Path(output)
     if not resume:
         output.mkdir(parents=True, exist_ok=False)
@@ -269,6 +290,8 @@ def _capture_locked(
     thread, queue, issues, count, scope = _progress(
         observations, selected_id, set(state["done"]), state.get("reference_done", [])
     )
+    if client is None and queue:
+        return None
     state["queue"] = list(queue)
     visited, failures = set(), []
     page_id = None
@@ -284,7 +307,7 @@ def _capture_locked(
     atomic_json(output / "checkpoint.json", state)
     try:
         if queue:
-            before = {p["id"] for p in client.call("list_pages")["pages"]}
+            before = page_ids(client)
             first = queue[0]
             pages = client.call(
                 "new_page",
@@ -458,6 +481,8 @@ def _capture_locked(
     ) as error:
         report["status"] = "failed"
         report["error"] = str(error)
+        if isinstance(error, BrowserUnavailable):
+            report["stop_reason"] = "browser_unavailable"
         report["parse_error"] = isinstance(error, (ValueError, KeyError, TypeError))
     finally:
         if report["status"] in ("failed", "interrupted"):
@@ -486,7 +511,9 @@ def _capture_locked(
                 subprocess.TimeoutExpired,
             ) as error:
                 failures.append({"reason": "tab_cleanup_failed", "detail": str(error)})
-        if failures and report["status"] == "observed":
+                if isinstance(error, BrowserUnavailable):
+                    report["browser_error"] = str(error)
+        if failures and report["status"] == "observed" and "browser_error" not in report:
             report["status"] = "partial"
         if thread is not None:
             report["thread"] = thread.to_dict()
@@ -500,8 +527,8 @@ def _capture_locked(
                 "extraction_issues": list(
                     {json.dumps(i, sort_keys=True): i for i in issues}.values()
                 ),
-                "tool_calls": client.calls,
-                "transport_response_bytes": client.response_bytes,
+                "tool_calls": client.calls if client is not None else 0,
+                "transport_response_bytes": client.response_bytes if client is not None else 0,
                 "elapsed_seconds": round(time.monotonic() - started, 2),
             }
         )

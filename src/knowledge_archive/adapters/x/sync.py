@@ -13,26 +13,64 @@ from ...core.model import pending, validate
 from ...core.store import atomic_json, load_json, utcnow
 
 
-def _failure_state(report, previous):
-    if report.get("status") == "observed":
+def _failure_state(report, previous, result=None):
+    state = result["capture_state"] if result else report["status"]
+    if state == "observed":
         return {}
-    reasons = [v.get("stop_reason", "") for v in report.get("visits", [])]
-    reasons += [f.get("reason", "") for f in report.get("failures", [])]
+    failures = report.get("failures", [])
+    if report.get("browser_error"):
+        failures = [item for item in failures if item.get("reason") != "tab_cleanup_failed"]
+    visits = report.get("visits", [])
+    reasons = [f.get("reason") for f in failures]
+    reasons.extend(v["stop_reason"] for v in visits if v.get("stop_reason") not in (
+        None, "no_new_visible_nodes", "direct_reference_observed", "context_observed",
+    ))
     error = report.get("error", "")
     issues = report.get("extraction_issues", [])
+    gaps = {k: v for k, v in (result or {}).get("capture_issues", {}).items() if v}
+    exhausted = result is not None and (
+        report["status"] == "observed" or report.get("pending_page_ids") == []
+    )
     login = "login" in error.lower() or "login_required" in reasons
-    reason = ("login_required" if login else "extraction_issues" if issues
-              else error or next((r for r in reasons if r), "incomplete_capture"))
+    if login:
+        reason = "login_required"
+    elif issues:
+        reason = "extraction_issues"
+    elif gaps.get("content"):
+        reason = gaps["content"][0]
+    else:
+        reason = error or next((r for r in reasons if r), None) or next(iter(gaps), "incomplete_capture")
     consecutive = previous.get("consecutive_failures", 0) + 1
     return {
         "failure_reason": reason,
-        "failure_details": issues or report.get("failures", []) or report.get("visits", []),
+        "failure_details": issues or failures or gaps or visits,
         "consecutive_failures": consecutive,
         "paused": bool(
-            login or issues or report.get("parse_error")
+            login or issues or exhausted or report.get("parse_error")
             or "progress_recompute_failed" in reasons or consecutive >= 3
         ),
     }
+
+
+def _capture_entry(store, client, tid, directory, collections, previous, **capture_options):
+    """Run one capture and determine its outcome from the committed entry."""
+    result = None
+    report = {}
+    try:
+        report = capture_thread(client, tid, directory, **capture_options)
+        if report is None or report.get("stop_reason") == "browser_unavailable":
+            return report, None
+        if report["status"] in ("observed", "partial"):
+            result = ingest(store, directory, collections)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.TimeoutExpired) as error:
+        report = {
+            **report,
+            "status": "failed",
+            "error": str(error),
+            "parse_error": isinstance(error, (ValueError, KeyError, TypeError)),
+        }
+    status = result["capture_state"] if result is not None else report["status"]
+    return report, {"status": status, **_failure_state(report, previous, result)}
 
 
 def sync(
@@ -91,6 +129,49 @@ def sync(
             )
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def _capture_candidates(data, state, collections):
+    reconciled_requests = 0
+    deleted = {
+        e["source_id"] for e in data.get("deleted_entries", {}).values()
+        if e["source"] == "x"
+    }
+    completed = {}
+    for entry in data["entries"].values():
+        record = data["records"][entry["record_id"]]
+        if record["source"] == "x" and entry["capture_state"] == "observed":
+            completed.setdefault(record["source_id"], set()).update(
+                entry["collections"]
+            )
+    # Manual imports/backfill may finish a queued discovery after it was
+    # saved. Reconcile each collection against current source truth before
+    # spending capture budget; scan anchors and attempt history are separate.
+    for tid, requested in list(state["pending"].items()):
+        remaining = [c for c in requested
+                     if tid not in deleted and c not in completed.get(tid, set())]
+        reconciled_requests += len(requested) - len(remaining)
+        if remaining:
+            state["pending"][tid] = remaining
+        else:
+            del state["pending"][tid]
+    candidates = {
+        tid: [c for c in cols if c in collections]
+        for tid, cols in state["pending"].items()
+        if any(c in collections for c in cols)
+    }
+    for entry in data["entries"].values():
+        record = data["records"][entry["record_id"]]
+        if (record["source"] == "x" and entry["capture_state"] != "observed"
+                and record["source_id"] not in deleted):
+            cols = [c for c in entry["collections"] if c in collections]
+            if cols:
+                candidates[record["source_id"]] = list(
+                    dict.fromkeys(
+                        [*candidates.get(record["source_id"], []), *cols]
+                    )
+                )
+    return candidates, reconciled_requests
 
 
 def _run(
@@ -241,56 +322,22 @@ def _run(
                     "login_required",
                     "wrong_account",
                     "wrong_route",
+                    "browser_unavailable",
                 ):
                     stopped = report["stop_reason"]
+            if report.get("browser_error") and stopped != "browser_unavailable":
+                run["failures"].append({"collection": collection, "error": report["browser_error"]})
+                stopped = stopped or "browser_unavailable"
             atomic_json(run_path, run)
             if stopped:
                 break
-        if stopped is None:
-            data = store.load()
-            deleted = {
-                e["source_id"] for e in data.get("deleted_entries", {}).values()
-                if e["source"] == "x"
-            }
-            completed = {}
-            for entry in data["entries"].values():
-                record = data["records"][entry["record_id"]]
-                if record["source"] == "x" and entry["capture_state"] == "observed":
-                    completed.setdefault(record["source_id"], set()).update(
-                        entry["collections"]
-                    )
-            # Manual imports/backfill may finish a queued discovery after it was
-            # saved. Reconcile each collection against current source truth before
-            # spending capture budget; scan anchors and attempt history are separate.
-            for tid, requested in list(state["pending"].items()):
-                remaining = [c for c in requested
-                             if tid not in deleted and c not in completed.get(tid, set())]
-                reconciled_requests += len(requested) - len(remaining)
-                if remaining:
-                    state["pending"][tid] = remaining
-                else:
-                    del state["pending"][tid]
+        if stopped in (None, "browser_unavailable"):
+            candidates, reconciled_requests = _capture_candidates(store.load(), state, collections)
             if reconciled_requests:
                 atomic_json(state_path, state)
                 run["reconciled_requests"] = (
                     run.get("reconciled_requests", 0) + reconciled_requests
                 )
-            candidates = {
-                tid: [c for c in cols if c in collections]
-                for tid, cols in state["pending"].items()
-                if any(c in collections for c in cols)
-            }
-            for entry in data["entries"].values():
-                record = data["records"][entry["record_id"]]
-                if (record["source"] == "x" and entry["capture_state"] != "observed"
-                        and record["source_id"] not in deleted):
-                    cols = [c for c in entry["collections"] if c in collections]
-                    if cols:
-                        candidates[record["source_id"]] = list(
-                            dict.fromkeys(
-                                [*candidates.get(record["source_id"], []), *cols]
-                            )
-                        )
             # Fresh discoveries always precede interrupted work and retries.
             queue = sorted(
                 candidates,
@@ -305,14 +352,15 @@ def _run(
                 ),
             )
             for tid in queue:
-                previous = state["attempts"].get(tid, {})
+                original = state["attempts"].get(tid)
+                previous = original or {}
                 if previous.get("paused"):
                     if tid not in resumed_ids:
                         continue
                     previous = {**previous, "consecutive_failures": 0}
                 remaining = int(max_seconds - (time.monotonic() - started))
                 if attempts_this_run >= max_entries or remaining < 1:
-                    stopped = (
+                    stopped = stopped or (
                         "entry_budget"
                         if attempts_this_run >= max_entries
                         else "time_budget"
@@ -326,82 +374,66 @@ def _run(
                 if not capture_dir.resolve().is_relative_to(runtime.resolve()):
                     raise ValueError("Capture path escapes sync runtime")
                 can_resume = (capture_dir / "checkpoint.json").is_file()
+                offline = stopped == "browser_unavailable"
+                if offline and not can_resume:
+                    continue
                 if capture_dir.exists() and not can_resume:
                     capture_dir = folder / ("capture-" + tid + "-" + uuid.uuid4().hex)
-                attempts_this_run += 1
-                state["attempts"][tid] = {
+                attempt = {
                     "count": previous.get("count", 0) + 1,
                     "at": utcnow(),
                     "capture": str(capture_dir.relative_to(store.root)),
                     "status": "interrupted",
                 }
-                atomic_json(state_path, state)
-                run["active"] = tid
-                atomic_json(run_path, run)
-                imported = False
-                try:
-                    report = capture_thread(
-                        client,
-                        tid,
-                        capture_dir,
-                        max_pages,
-                        max_scrolls,
-                        resume=can_resume,
-                        max_total_scrolls=max_total_scrolls,
-                        max_seconds=remaining,
-                    )
-                    state["attempts"][tid]["status"] = report["status"]
-                    state["attempts"][tid].update(_failure_state(
-                        report, previous
-                    ))
-                    if report["status"] in ("observed", "partial"):
-                        for collection in candidates[tid]:
-                            ingest(store, capture_dir, collection)
-                        unhandled = [
-                            c
-                            for c in state["pending"].get(tid, [])
-                            if c not in candidates[tid]
-                        ]
-                        if unhandled:
-                            state["pending"][tid] = unhandled
-                        else:
-                            state["pending"].pop(tid, None)
-                        imported = True
+                if not offline:
+                    state["attempts"][tid] = attempt
+                    atomic_json(state_path, state)
+                    run["active"] = tid
+                    atomic_json(run_path, run)
+                report, outcome = _capture_entry(
+                    store, None if offline else client, tid, capture_dir, candidates[tid], previous,
+                    resume=can_resume, max_pages=max_pages, max_scrolls=max_scrolls,
+                    max_total_scrolls=max_total_scrolls, max_seconds=remaining,
+                )
+                if report is None:
+                    continue  # This checkpoint still needs browser pages.
+                if outcome is None or report.get("browser_error"):
+                    stopped = "browser_unavailable"
+                    run["failures"].append({"error": report.get("browser_error") or report["error"]})
+                if outcome is None:
+                    if report.get("observation_files"):
+                        # Keep newly accepted evidence without charging an outage.
+                        state["attempts"][tid] = {**(original or {}), "capture": attempt["capture"]}
+                    elif original is not None:
+                        state["attempts"][tid] = original
                     else:
-                        run["failures"].append(
-                            {"id": tid, "error": report.get("error", "capture failed")}
-                        )
-                    if "login" in report.get("error", "").lower() or any(
-                        v.get("stop_reason") == "login_required"
-                        for v in report.get("visits", [])
-                    ):
-                        stopped = "login_required"
-                except (
-                    CaptureError,
-                    OSError,
-                    ValueError,
-                    KeyError,
-                    TypeError,
-                    RuntimeError,
-                    subprocess.TimeoutExpired,
-                ) as error:
-                    state["attempts"][tid]["status"] = "failed"
-                    state["attempts"][tid].update(_failure_state(
-                        {
-                            "status": "failed", "error": str(error),
-                            "parse_error": isinstance(error, (ValueError, KeyError, TypeError)),
-                        }, previous
-                    ))
-                    run["failures"].append({"id": tid, "error": str(error)})
-                    if "login" in str(error).lower():
-                        stopped = "login_required"
-                atomic_json(state_path, state)
-                if imported:
+                        state["attempts"].pop(tid, None)
+                    run.pop("active", None)
+                    atomic_json(state_path, state)
+                    atomic_json(run_path, run)
+                    continue
+                attempt.update(outcome)
+                if report["status"] in ("observed", "partial"):
+                    unhandled = [
+                        c for c in state["pending"].get(tid, [])
+                        if c not in candidates[tid]
+                    ]
+                    if unhandled:
+                        state["pending"][tid] = unhandled
+                    else:
+                        state["pending"].pop(tid, None)
                     if tid not in run["processed"]:
                         run["processed"].append(tid)
+                else:
+                    run["failures"].append({"id": tid, "error": report.get("error", "capture failed")})
+                if outcome.get("failure_reason") == "login_required":
+                    stopped = "login_required"
+                attempts_this_run += 1
+                state["attempts"][tid] = attempt
+                atomic_json(state_path, state)
                 run.pop("active", None)
                 atomic_json(run_path, run)
-                if stopped:
+                if stopped and stopped != "browser_unavailable":
                     break
     except (
         CaptureError,

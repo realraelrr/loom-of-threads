@@ -7,10 +7,13 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from knowledge_archive.adapters.x.capture import BrowserUnavailable, ChromeDevTools, capture_thread
+from knowledge_archive.adapters.x.ingest import ingest
 from knowledge_archive.adapters.x.sync import sync
 from knowledge_archive.core.store import Store, atomic_json, load_json
 from test_engine import example
-from test_capture import Browser
+from test_capture import Browser, observation
+from test_ingest import source
 
 
 class SyncTests(unittest.TestCase):
@@ -59,14 +62,14 @@ class SyncTests(unittest.TestCase):
         atomic_json(output / "report.json", report)
         return report
 
-    def ingest(self, store, directory, collection):
+    def ingest(self, store, directory, collections):
         tid = load_json(directory / "report.json")["selected_id"]
         data = store.load()
         entry = data["entries"][tid]
         entry["capture_state"] = "partial"
-        entry["collections"] = list(dict.fromkeys([*entry["collections"], collection]))
+        entry["collections"] = list(dict.fromkeys([*entry["collections"], *collections]))
         store.save(data)
-        return {"entry": tid}
+        return {"entry": tid, "capture_state": entry["capture_state"]}
 
     def run_sync(self, **kwargs):
         with (
@@ -137,6 +140,163 @@ class SyncTests(unittest.TestCase):
         second = self.run_sync(max_entries=3, resume=first["run_id"])
         self.assertEqual(self.seen[3:], [("100", True), ("101", True), ("102", True)])
         self.assertEqual(second["processed_total"], 3)
+
+    def test_ingest_gap_with_empty_browser_queue_pauses_and_keeps_both_collections(self):
+        obs = observation(ids=("100",), target="100")
+        obs["records"] = [source(article={"title": "Preview"})]
+        state_path = self.root / "raw/sync-state.json"
+        atomic_json(state_path, {
+            "schema_version": 1, "profile": "example",
+            "pending": {"100": ["reposts", "likes"]}, "attempts": {},
+        })
+        with (
+            patch("knowledge_archive.adapters.x.sync.discover", side_effect=self.discovery),
+            patch("knowledge_archive.adapters.x.sync.ingest", wraps=ingest) as import_capture,
+        ):
+            first = sync(self.store, Browser([obs] * 3), max_entries=1)
+        import_capture.assert_called_once()
+        attempt = load_json(state_path)["attempts"]["100"]
+        report = load_json(self.root / attempt["capture"] / "report.json")
+        self.assertEqual(report["status"], "observed")
+        self.assertEqual(report["pending_page_ids"], [])
+        self.assertEqual(attempt["status"], "partial")
+        self.assertEqual(first["paused"][0]["failure_reason"], "100:missing_article_body")
+        self.assertEqual(first["paused"][0]["failure_details"]["content"], ["100:missing_article_body"])
+        entry = self.store.load()["entries"]["100"]
+        self.assertEqual(entry["capture_state"], "partial")
+        self.assertEqual(entry["collections"], ["likes", "reposts"])
+        self.run_sync()
+        self.assertNotIn(("100", True), self.seen)
+        self.assertEqual(load_json(state_path)["attempts"]["100"], attempt)
+
+    def test_browser_outage_replays_only_offline_ready_checkpoints(self):
+        attempts = {}
+        for tid, scrolls in (("101", 0), ("102", 2)):
+            obs = observation(ids=(tid,), target=tid)
+            obs["records"] = [{**source(), "id": tid}]
+            directory = self.store.runtime / "sync" / ("previous-" + tid)
+            capture_thread(Browser([obs] * 3), tid, directory, 1, scrolls)
+            # Old queue snapshots in both directions must be recomputed.
+            checkpoint_path = directory / "checkpoint.json"
+            checkpoint = load_json(checkpoint_path)
+            checkpoint["queue"] = [tid] if scrolls else []
+            atomic_json(checkpoint_path, checkpoint)
+            attempts[tid] = {
+                "count": 1, "status": "partial", "consecutive_failures": 1,
+                "capture": str(directory.relative_to(self.store.root)),
+            }
+        state_path = self.root / "raw/sync-state.json"
+        atomic_json(state_path, {
+            "schema_version": 1, "profile": "example", "attempts": attempts,
+            "pending": {"100": ["reposts"], "102": ["likes", "reposts"]},
+        })
+        response = [{"type": "text", "text": "Could not connect to Chrome."}]
+        cli = ChromeDevTools(["synthetic-cli"])
+        with patch("knowledge_archive.adapters.x.capture.subprocess.run",
+                   return_value=subprocess.CompletedProcess([], 0, json.dumps(response), "")):
+            report = sync(self.store, cli)
+        self.assertEqual(cli.calls, 1)
+        self.assertEqual(report["stop_reason"], "browser_unavailable")
+        self.assertEqual(list(report["discoveries"]), ["likes"])
+        self.assertIn("Could not connect to Chrome", report["failures"][0]["error"])
+        self.assertEqual(report["processed_this_invocation"], 1)
+        state = load_json(state_path)
+        self.assertNotIn("100", state["attempts"])
+        self.assertEqual(state["attempts"]["101"], attempts["101"])
+        self.assertEqual(state["attempts"]["102"]["status"], "observed")
+        self.assertEqual(state["pending"], {"100": ["reposts"]})
+        self.assertEqual(self.store.load()["entries"]["102"]["collections"], ["likes", "reposts"])
+
+    def test_browser_disconnect_during_capture_is_a_run_failure(self):
+        response = [{"type": "text", "text": "Could not connect to Chrome."}]
+        cli = ChromeDevTools(["synthetic-cli"])
+        state_path = self.root / "raw/sync-state.json"
+        prior = {"count": 2, "status": "failed", "consecutive_failures": 2}
+        atomic_json(state_path, {
+            "schema_version": 1, "profile": "example",
+            "attempts": {"100": prior}, "pending": {"100": ["likes"]},
+        })
+        with (
+            patch("knowledge_archive.adapters.x.sync.discover", side_effect=self.discovery),
+            patch("knowledge_archive.adapters.x.capture.subprocess.run", side_effect=[
+                subprocess.CompletedProcess([], 0, '{"pages":[]}', ""),
+                subprocess.CompletedProcess([], 0, json.dumps(response), ""),
+            ]),
+        ):
+            report = sync(self.store, cli)
+        self.assertEqual(report["stop_reason"], "browser_unavailable")
+        self.assertEqual(len(report["failures"]), 1)
+        self.assertNotIn("id", report["failures"][0])
+        self.assertEqual(report["processed_this_invocation"], 0)
+        self.assertEqual(load_json(state_path)["attempts"], {"100": prior})
+        self.assertEqual(cli.calls, 2)
+
+    def test_capture_outage_tracks_new_evidence_after_replacing_unusable_checkpoint(self):
+        state_path = self.root / "raw/sync-state.json"
+        old = ".archive/sync/previous-100"
+        (self.root / old).mkdir(parents=True)
+        original = {"count": 2, "status": "partial", "consecutive_failures": 2, "capture": old}
+        atomic_json(state_path, {
+            "schema_version": 1, "profile": "example",
+            "attempts": {"100": original}, "pending": {},
+        })
+        data = self.store.load()
+        for tid in ("101", "102"):
+            data["entries"][tid]["capture_state"] = "observed"
+        self.store.save(data)
+        obs = observation(ids=("100",), target="100")
+        obs["records"] = [source()]
+        browser = Browser([obs, BrowserUnavailable("Chrome disconnected")])
+        with patch("knowledge_archive.adapters.x.sync.discover", side_effect=self.discovery):
+            summary = sync(self.store, browser)
+        after = load_json(state_path)["attempts"]["100"]
+        self.assertNotEqual(after["capture"], old)
+        self.assertEqual(after, {**original, "capture": after["capture"]})
+        checkpoint = load_json(self.root / after["capture"] / "checkpoint.json")
+        self.assertEqual(len(checkpoint["accepted"]), 1)
+        self.assertEqual(summary["processed_this_invocation"], 0)
+
+    def test_completed_capture_is_ingested_when_cleanup_loses_browser(self):
+        obs = observation(ids=("100",), target="100")
+        obs["records"] = [source()]
+        browser = Browser([obs] * 3)
+        with (
+            patch("knowledge_archive.adapters.x.sync.discover", side_effect=self.discovery),
+            patch.object(browser, "owns_page", side_effect=BrowserUnavailable("Chrome disconnected")),
+        ):
+            summary = sync(self.store, browser)
+        state = load_json(self.root / "raw/sync-state.json")
+        self.assertEqual(summary["stop_reason"], "browser_unavailable")
+        self.assertEqual(summary["failures"], [{"error": "Chrome disconnected"}])
+        self.assertEqual(summary["paused"], [])
+        self.assertEqual(summary["processed_this_invocation"], 1)
+        self.assertEqual(set(state["attempts"]), {"100"})
+        attempt = state["attempts"]["100"]
+        self.assertEqual(attempt["status"], "observed")
+        self.assertEqual(self.store.load()["entries"]["100"]["capture_state"], "observed")
+        saved = load_json(self.root / attempt["capture"] / "report.json")
+        self.assertEqual(saved["failures"][0]["reason"], "tab_cleanup_failed")
+
+    def test_discovery_cleanup_outage_keeps_verified_overlap_and_stops_browser(self):
+        from test_discover import Browser as CollectionBrowser, observation as collection_observation
+
+        data = self.store.load()
+        for index in range(103, 121):
+            tid = str(index)
+            data["records"]["x:" + tid] = {**data["records"]["x:100"], "source_id": tid}
+            data["entries"][tid] = {**data["entries"]["100"], "record_id": "x:" + tid, "members": ["x:" + tid]}
+        self.store.save(data)
+        browser = CollectionBrowser([collection_observation(list(data["entries"]))])
+        with patch.object(browser, "owns_page", side_effect=BrowserUnavailable("Chrome disconnected")):
+            summary = sync(self.store, browser)
+        scan = summary["discoveries"]["likes"]
+        self.assertEqual(scan["status"], "observed")
+        self.assertEqual(scan["stop_reason"], "known_overlap")
+        self.assertEqual(summary["stop_reason"], "browser_unavailable")
+        self.assertEqual(summary["processed_this_invocation"], 0)
+        saved = load_json(self.root / scan["path"] / "report.json")
+        self.assertIn("tab_cleanup_failed", saved["failures"][0])
+        self.assertFalse(load_json(self.root / "raw/sync-state.json")["scans"])
 
     def test_login_failure_stops_before_capture(self):
         def failed(*args, **kwargs):

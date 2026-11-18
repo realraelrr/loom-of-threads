@@ -50,11 +50,20 @@ def unique_object(pairs):
     return result
 
 
-def json_snapshot(path):
+def _parse_json(raw):
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
+
+
+def parse_archive(raw):
+    data = _parse_json(raw)
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        raise ValueError("Unsupported archive schema_version")
+    return data
+
+
+def json_snapshot(path, parse=_parse_json):
     raw = Path(path).read_bytes()
-    return json.loads(
-        raw.decode("utf-8"), object_pairs_hook=unique_object
-    ), hashlib.sha256(raw).hexdigest()
+    return parse(raw), hashlib.sha256(raw).hexdigest()
 
 
 def load_json(path):
@@ -89,10 +98,7 @@ class Store:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
     def snapshot(self):
-        data, sha = json_snapshot(self.path)
-        if not isinstance(data, dict) or data.get("schema_version") != 1:
-            raise ValueError("Unsupported archive schema_version")
-        return data, sha
+        return json_snapshot(self.path, parse_archive)
 
     def load(self):
         return self.snapshot()[0]

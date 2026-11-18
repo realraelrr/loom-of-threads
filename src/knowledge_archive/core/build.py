@@ -84,6 +84,16 @@ def render_record(data, rid):
     return "\n".join(lines) + "\n"
 
 
+def record_search_text(record):
+    parts = []
+    for block in record["blocks"]:
+        if block["kind"] == "markdown":
+            parts.append(block["text"])
+        elif block["kind"] == "image" and block.get("alt"):
+            parts.append(block["alt"])
+    return "\n\n".join(parts)
+
+
 def make_db(path, data, l2_index):
     with closing(sqlite3.connect(path)) as conn, conn:
         conn.executescript("""
@@ -101,7 +111,7 @@ def make_db(path, data, l2_index):
                     r["title"],
                     r["author"].get("handle"),
                     r["created_at"],
-                    body(data, rid),
+                    record_search_text(r),
                     r["url"],
                     r["coverage"],
                     "records/" + record_file(rid),
@@ -155,14 +165,19 @@ def build(store):
             (generation / name).mkdir()
         l2_index = {s["id"]: (l, s) for l in data["taxonomy"] for s in l["subtopics"]}
         try:
+            article_links = []
             for rid, r in data["records"].items():
-                doc = render_record(data, rid)
-                (generation / "records" / record_file(rid)).write_text(
-                    doc, encoding="utf-8"
+                filename = record_file(rid)
+                (generation / "records" / filename).write_text(
+                    render_record(data, rid), encoding="utf-8"
                 )
                 if r.get("is_document"):
-                    (generation / "articles" / record_file(rid)).write_text(
-                        doc, encoding="utf-8"
+                    title = " ".join(r["title"].split()) or rid
+                    label = re.sub(r"([\\\[\]*_`~])", r"\\\1", html.escape(title))
+                    link = f"[{label}](../records/{filename})"
+                    article_links.append(link)
+                    (generation / "articles" / filename).write_text(
+                        f"{link}\n", encoding="utf-8"
                     )
             nav = [
                 f"# {config.get('title', 'Knowledge Archive')}",
@@ -172,6 +187,12 @@ def build(store):
                 "原文和媒体是来源证据；综述是 Agent 判断。采集覆盖状态不代表平台内容绝对完整。",
                 "",
             ]
+            if article_links:
+                links = "\n".join(f"- {link}" for link in sorted(article_links, key=str.casefold))
+                (generation / "articles/README.md").write_text(
+                    f"# 文章目录\n\n{links}\n", encoding="utf-8"
+                )
+                nav.append("- [文章目录](articles/README.md)")
             for l1 in data["taxonomy"]:
                 topic_name = "topic-" + l1["id"] + ".md"
                 doc = [f"# {l1['name']}", ""]

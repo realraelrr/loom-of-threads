@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from knowledge_archive.core.store import Store, digest
 from knowledge_archive.adapters.x.content import from_capture
+from knowledge_archive.adapters.x.evidence import verify_evidence
 from knowledge_archive.adapters.x.ingest import ingest, _capture
 
 
@@ -101,6 +102,15 @@ class IngestTests(unittest.TestCase):
             )
         )
         return path
+
+    def test_multi_collection_import_validates_all_names_before_writing(self):
+        capture = self.capture("collections")
+        before = digest(self.store.path)
+        with self.assertRaisesRegex(ValueError, "collection"):
+            ingest(self.store, capture, ["likes", "unknown"])
+        self.assertEqual(digest(self.store.path), before)
+        ingest(self.store, capture, ["reposts", "likes", "reposts"])
+        self.assertEqual(self.store.load()["entries"]["x:100"]["collections"], ["reposts", "likes"])
 
     def test_article_references_are_records_not_collected_entries(self):
         root = source(article=article_with_tweets("200", "200"))
@@ -419,6 +429,9 @@ class IngestTests(unittest.TestCase):
         ingest(self.store, capture)
         dest = self.store.root / self.store.load()["records"]["x:100"]["evidence"]
         self.assertEqual({p.name for p in dest.iterdir()}, {"report.json", "obs.json"})
+        self.assertEqual(verify_evidence(self.store), {
+            "status": "ok", "scanned_bundles": 1, "referenced_bundles": 1, "issues": [],
+        })
 
     def test_existing_incomplete_evidence_cannot_be_committed(self):
         capture = self.capture("capture")

@@ -22,7 +22,7 @@ Capture observations are saved before later navigation. Checkpoints carry file h
 
 ## Publication
 
-Each build stages Markdown, SQLite and a source manifest in a temporary directory and validates before updating the fixed `view/` directory. Unchanged files are retained; Markdown is updated before SQLite, then obsolete files are removed. There are no symlinks or retained generations. Publication is not atomic across files: an interrupted copy can leave mixed outputs and a subsequent build repairs them. Staging failures leave the previous view intact. Media links point directly to the archive media directory.
+Each build stages Markdown, SQLite and a source manifest in a temporary directory and validates before updating the fixed `view/` directory. Unchanged files are retained; Markdown is updated before SQLite, then obsolete files are removed. There are no symlinks or retained generations. Publication is not atomic across files: an interrupted copy can leave mixed outputs and a subsequent build repairs them. Staging failures leave the previous view intact. Media links point directly to the archive media directory. Published record search indexes each author’s own blocks. The reading view and entry-level full text include direct quotations. The article index and compatibility pages link to canonical record files.
 
 ## Extension
 
@@ -43,7 +43,7 @@ Capture and ingestion share one reference-scope calculation: author-thread and r
 
 A stale selected observation cannot replace the entry's latest membership, context, coverage or scope. Associated records may still merge by their own observation timestamps and identity/relationship checks. `ignored_stale` refers to the selected entry decision; `merged_records` reports useful record updates. Imported evidence does not automatically clear an older entry's gaps.
 
-Sync records consecutive incomplete attempts and pause reasons in existing attempt state. Temporary failures retry next run. Three consecutive incomplete attempts, authentication failure or extraction errors pause a source for explicit review. New discoveries have priority over active and retried work. Explicit resume only unlocks items associated with that run. There are no calendar delays or code-fingerprint unlocks. Cumulative scroll budgets remain intact.
+Sync records consecutive incomplete attempts and pause reasons in existing attempt state. Temporary failures retry next run. Three consecutive incomplete attempts, authentication failure or extraction errors pause a source for explicit review. Retry scheduling uses the committed entry coverage. An exhausted page queue with a remaining import gap is paused for review. A browser-wide outage leaves per-post retry counts intact for work requiring pages and allows ready checkpoints to be imported offline. New discoveries have priority over active and retried work. Explicit resume only unlocks items associated with that run. There are no calendar delays or code-fingerprint unlocks. Cumulative scroll budgets remain intact.
 
 ## Reviewed removal
 

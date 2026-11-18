@@ -22,22 +22,23 @@ description: 增加、更新和维护 Loom of Threads 本地知识库，采集�
 
 ## 更新流程
 
-1. `check`、`pending`、`watermark --collection likes`：从真实状态确定待办，不依赖上次聊天记忆。水位线是近期入口集合，不是“遇到一个 ID 就肯定采完”的证明。
-2. 采集 X 时使用官方 Chrome DevTools CLI/MCP 连接已登录浏览器。先确认连接；不导出 Cookie。页面编号仅会话内有效。页面异常可用 Computer Use 检查，但原文和媒体应由结构化采集器落盘。
-3. 账户更新先运行 `loom sync-x --max-entries 20 --max-seconds 900`，可用 `--devtools-command node /path/to/chrome-devtools.js` 指定官方 CLI。核对报告中的 discoveries、failures、needs_curation、pending_counts 和 paused；暂停项保留原因，不是完成或删除。临时失败下轮再试，连续三次未完成或登录/提取错误会暂停。检查已有证据能否重新 ingest，修复后用 resume 恢复该运行相关项。累计滚动预算不会重置，不删除 checkpoint 或无限提高预算；退出码 2 表示 partial。中断使用 `--resume RUN_ID`；正常下一周期创建新 run，保留 `raw/sync-state.json` 的扫描基线与历史尝试次数，以及 `.archive/sync/` 的抓取断点。不删除待办规避错误。
+1. 用 `check` 输出中的 `pending` 确定待办，用 `watermark --collection likes` 查看近期入口。同一快照复用已取得的检查结果。水位线是近期入口集合，不是“遇到一个 ID 就肯定采完”的证明。
+2. 采集 X 时使用官方 Chrome DevTools CLI/MCP 连接已登录浏览器。通过同步报告确认连接状况。浏览器全局不可用时，同步器停止页面操作，并处理可离线完成的断点。页面编号仅会话内有效。页面异常可用 Computer Use 检查，但原文和媒体应由结构化采集器落盘。
+3. 账户更新先运行 `loom sync-x --max-entries 20 --max-seconds 900`，可用 `--devtools-command node /path/to/chrome-devtools.js` 指定官方 CLI。核对报告中的 discoveries、failures、needs_curation、pending_counts 和 paused；暂停项保留原因。入库仍有缺口而采集队列已空时，核对报告中的原因和现存证据。临时失败下轮再试，连续三次未完成或登录/提取错误会暂停。检查已有证据能否重新 ingest，修复后用 resume 恢复该运行相关项。累计滚动预算不会重置，不删除 checkpoint 或无限提高预算；退出码 2 表示 partial。中断使用 `--resume RUN_ID`；正常下一周期创建新 run，保留 `raw/sync-state.json` 的扫描基线与历史尝试次数，以及 `.archive/sync/` 的抓取断点。不删除待办规避错误。
    对明确的 X 入口也可运行：
    ```sh
    uv run python -m knowledge_archive.adapters.x.capture POST_ID --output .archive/captures/UNIQUE_RUN --max-pages 12 --max-scrolls 6
    ```
    对同一未完成目录使用 `--resume`。检查 report.json 的 status、pending_page_ids、extraction_issues 和 visits；返回码 0 不代表内容绝对完整。达到 total_scroll_budget 或页面结构不支持时报告缺口，不无限重试。
 4. `ingest-x CAPTURE_DIR` 导入；程序保留作者连续回复、必要上文和直接引用正文；更深引用保留链接，并用 capture_scope 记录边界。其他评论不自动成为收录入口。`partial` 可以保存已获取的证据，但不得改成完整。
-5. `pending` 列出未分类入口。根据完整阅读单元与原文决定标签：
+5. 用本轮同步报告的 `needs_curation` 或最新检查中的 `need_labels` 定位未分类入口。根据完整阅读单元与原文决定标签：
    ```sh
    loom label ENTRY_ID --l2 CATEGORY_ID --ttl tactical --status active
    ```
    分类不匹配时保留待办并提出建议，不硬塞分类。非 active 必须用 `--note` 解释。复核仍有效时用 `--reviewed-at` 记录带时区时间，不为消除提示而改变 TTL。
 6. 新内容改变结论时，用 `synthesis L2 JSON_FILE` 更新该分类的字符串数组。`[#ENTRY_ID]` 引用同分类入口；区分作者意见、可核实事实、适用条件，不把同源重复帖子当独立证据。
-7. `fetch` 完成媒体校验，`build` 发布一致版本。生成/校验失败保留旧视图；固定目录发布阶段失败可能留下混合结果，应重新 build 修复，不能宣称已完整发布。已经抓到的原文无需重新采集。`audit` 输出到期复核项。
+   同轮修改多个入口或分类时，用 `loom curate edits.json` 一次提交。请求含 `labels`（按入口 ID 的标签补丁）、`synthesis`（按分类 ID 的完整字符串数组），可用 `reason` 记录依据。将标准输出保存至本轮工作目录的新回执文件，保留修改前后值。
+7. `fetch` 完成媒体校验，`build` 发布一致版本。生成/校验失败保留旧视图；固定目录发布阶段失败可能留下混合结果，应重新 build 修复，不能宣称已完整发布。已经抓到的原文无需重新采集。`audit --due-only` 输出到期复核项。备份验收或追查历史来源时，用 `verify-evidence` 核对采集包指纹。
 
 ## 修改与删除
 

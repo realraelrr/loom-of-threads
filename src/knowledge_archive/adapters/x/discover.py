@@ -8,7 +8,7 @@ import uuid
 from importlib.resources import files
 from pathlib import Path
 
-from .capture import CaptureError
+from .capture import BrowserUnavailable, CaptureError, page_ids
 from ...core.store import atomic_json, digest
 
 
@@ -88,7 +88,7 @@ def discover(
     page_id = None
     seen, visible, consecutive, idle = set(), set(), 0, 0
     try:
-        before = {p["id"] for p in client.call("list_pages")["pages"]}
+        before = page_ids(client)
         url = f"https://x.com/{profile}/{collection}"
         pages = client.call("new_page", url, "--background", "--timeout=25000")["pages"]
         created = [p for p in pages if p["id"] not in before]
@@ -161,7 +161,7 @@ def discover(
         subprocess.TimeoutExpired,
     ) as error:
         report["status"] = "failed"
-        report["stop_reason"] = "error"
+        report["stop_reason"] = "browser_unavailable" if isinstance(error, BrowserUnavailable) else "error"
         report["error"] = str(error)
     finally:
         if page_id is not None:
@@ -177,7 +177,9 @@ def discover(
                 subprocess.TimeoutExpired,
             ) as error:
                 report["failures"].append("tab_cleanup_failed: " + str(error))
-        if report["failures"] and report["status"] == "observed":
+                if isinstance(error, BrowserUnavailable):
+                    report["browser_error"] = str(error)
+        if report["failures"] and report["status"] == "observed" and "browser_error" not in report:
             report["status"] = "partial"
         report["failures"] = list(dict.fromkeys(report["failures"]))
         report["elapsed_seconds"] = round(time.monotonic() - started, 2)

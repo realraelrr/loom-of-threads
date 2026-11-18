@@ -39,7 +39,7 @@ loom --root /path/to/archive check
 loom --root /path/to/archive pending
 loom --root /path/to/archive label ENTRY_ID --l2 1.1 --ttl tactical --status active
 loom --root /path/to/archive synthesis 1.1 /path/to/bullets.json
-loom --root /path/to/archive audit
+loom --root /path/to/archive audit --due-only
 loom --root /path/to/archive fetch
 loom --root /path/to/archive build
 ```
@@ -47,6 +47,16 @@ loom --root /path/to/archive build
 所有正式变更写进 `raw/archive.json`；证据位于 `raw/evidence/`，媒体位于 `media/`。构建先在临时目录完整生成并校验，再增量更新普通目录 `view/`，最后清理失效产物。生成/校验失败不影响旧视图；发布阶段失败可能留下混合版本，报错后重新 build 修复。不保留多代构建。`media/` 需要独立备份，远程 URL 不是永久备份。
 
 当前使用单机写锁，并检查源文件变化以避免覆盖人工编辑；不要让多台机器同时修改同一云盘目录。
+
+### 整理回执与证据核验
+
+一轮涉及多个标签和综述时，使用 `loom curate edits.json > receipt.json`，将回执保存在本轮工作目录。请求中的 `labels` 按入口 ID 提供要更新的字段，`synthesis` 按分类 ID 提供完整的替换数组。可用 `reason` 记录本轮依据。引擎在一次写锁内校验最终引用并提交，回执包含每项的修改前后值。单项操作可继续使用 `label` 和 `synthesis`。
+
+```json
+{"reason":"复核原文后更新归类","labels":{"100":{"l2":"1.2"}},"synthesis":{"1.1":[],"1.2":["更新的判断 [#100]"]}}
+```
+
+`check` 返回结构和媒体待办，同一阶段可直接使用其中的 `pending`。`audit --due-only` 只列到期复核项，原有 `audit` 仍返回完整待办。备份验收或排查历史证据时运行 `loom verify-evidence`，核验已存的 X 单帖采集包及当前记录对它们的引用。发现异常会输出路径、指纹及引用记录，退出码为 2。
 
 ## X 账户同步
 

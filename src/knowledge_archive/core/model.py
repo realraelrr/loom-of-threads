@@ -224,8 +224,9 @@ def validate(data, store=None):
                 lab["status"] == "active" or bool(lab.get("note", "").strip()),
                 f"Missing status reason: {eid}",
             )
-            if lab.get("reviewed_at"):
-                timestamp(lab["reviewed_at"])
+            reviewed_at = lab.get("reviewed_at")
+            if reviewed_at is not None and reviewed_at != "":
+                timestamp(reviewed_at)
             for target in CITATION.findall(lab.get("note", "")):
                 other = data["entries"].get(target, {}).get("label")
                 require(

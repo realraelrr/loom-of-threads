@@ -6,6 +6,7 @@ import json
 import sys
 from pathlib import Path
 from .core.store import Store, atomic_json, load_json
+from .core.curation import curate
 from .core.model import validate, pending, timestamp
 from .core.build import build
 from .core.assets import fetch_assets, verify_asset
@@ -55,6 +56,10 @@ def execute(args):
         from .adapters.x.migrate import migrate
 
         return migrate(store)
+    if args.command == "verify-evidence":
+        from .adapters.x.evidence import verify_evidence
+
+        return verify_evidence(store)
     if args.command == "ingest-x":
         from .adapters.x.ingest import ingest
 
@@ -68,27 +73,18 @@ def execute(args):
             failures = fetch_assets(store, data, store.config())
             store.save(data, expected)
             return {"failures": failures, "status": "partial" if failures else "ok"}
+    if args.command == "curate":
+        return curate(store, load_json(args.request))
     if args.command == "label":
-        with store.writer():
-            data, expected = store.snapshot()
-            old = data["entries"][args.id].get("label") or {}
-            label = {**old, "l2": args.l2, "ttl": args.ttl, "status": args.status}
-            if args.note is not None:
-                label["note"] = args.note
-            if args.reviewed_at is not None:
-                label["reviewed_at"] = args.reviewed_at
-            data["entries"][args.id]["label"] = label
-            validate(data, store)
-            store.save(data, expected)
-        return {"entry": args.id, "label": label}
+        patch = {"l2": args.l2, "ttl": args.ttl, "status": args.status}
+        if args.note is not None:
+            patch["note"] = args.note
+        if args.reviewed_at is not None:
+            patch["reviewed_at"] = args.reviewed_at
+        receipt = curate(store, {"labels": {args.id: patch}})
+        return {"entry": args.id, "label": receipt["edits"][0]["after"]}
     if args.command == "synthesis":
-        with store.writer():
-            data, expected = store.snapshot()
-            data["synthesis"][args.l2] = json.loads(
-                Path(args.file).read_text(encoding="utf-8")
-            )
-            validate(data, store)
-            store.save(data, expected)
+        curate(store, {"synthesis": {args.l2: load_json(args.file)}})
         return {"l2": args.l2}
     data = store.load()
     validate(data, store)
@@ -141,6 +137,8 @@ def execute(args):
             age = (now - timestamp(start)).days
             if age > {"ephemeral": 30, "tactical": 90}[lab["ttl"]]:
                 due.append({"id": eid, "age_days": age, "ttl": lab["ttl"]})
+        if args.due_only:
+            return {"due": due}
         return {"due": due, "pending": archive_pending(store, data)}
     raise ValueError("Unsupported command")
 
@@ -149,8 +147,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path.cwd())
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ["check", "pending", "build", "fetch", "audit", "migrate-x"]:
+    for name in ["check", "pending", "build", "fetch", "migrate-x"]:
         sub.add_parser(name)
+    p = sub.add_parser("audit")
+    p.add_argument("--due-only", action="store_true", help="Only list due labels and skip media verification")
+    p = sub.add_parser("curate", help="Apply related labels and synthesis edits together and print their changes")
+    p.add_argument("request", type=Path)
+    sub.add_parser("verify-evidence", help="Verify all stored X capture bundle fingerprints")
     p = sub.add_parser("cleanup-preview", help="Preview exact entry removal; retains evidence and media")
     p.add_argument("request", type=Path)
     p.add_argument("--output", type=Path, required=True)

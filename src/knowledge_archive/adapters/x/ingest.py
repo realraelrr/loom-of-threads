@@ -1,6 +1,5 @@
 """Validate immutable observations, select related content, and commit atomically."""
 
-from copy import deepcopy
 import hashlib
 import json
 import os
@@ -9,6 +8,7 @@ import tempfile
 from urllib.parse import urlsplit
 import re
 from .content import from_capture, iso, referenced_ids, reference_scope
+from .evidence import CAPTURES, capture_fingerprint, observation_names
 from .threads import ThreadGraph
 from ...core.model import validate, timestamp
 from ...core.store import unique_object
@@ -39,21 +39,10 @@ def _capture(capture_dir):
         or not selected.isdigit()
     ):
         raise ValueError("Selected X ID must be a decimal string")
-    if (
-        not isinstance(report.get("observation_files"), list)
-        or not report["observation_files"]
-    ):
-        raise ValueError("Capture report must name observation files")
+    names = observation_names(report)
     chosen, ranks, record_issues, seen_visible, global_issues = {}, {}, {}, set(), []
     all_sources = []
-    for name in report["observation_files"]:
-        if (
-            not isinstance(name, str)
-            or Path(name).name != name
-            or "\\" in name
-            or name in payloads
-        ):
-            raise ValueError("Observation names must be unique relative filenames")
+    for name in names:
         path = capture_dir / name
         if not path.resolve().is_relative_to(capture_dir):
             raise ValueError("Observation path escapes capture directory")
@@ -106,21 +95,14 @@ def _capture(capture_dir):
     )  # Reject contradictory source relationships before ranking payloads.
     if selected not in seen_visible:
         raise ValueError("Selected post was never observed as a visible post")
-    fingerprint = hashlib.sha256(
-        json.dumps(
-            {
-                name: hashlib.sha256(content).hexdigest()
-                for name, content in payloads.items()
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode()
-    ).hexdigest()
+    fingerprint = capture_fingerprint(
+        {name: hashlib.sha256(content).hexdigest() for name, content in payloads.items()}
+    )
     return report, chosen, ranks, record_issues, global_issues, payloads, fingerprint
 
 
 def _save_evidence(store, fingerprint, payloads):
-    parent = store.root / "raw/evidence/captures"
+    parent = store.root / CAPTURES
     if not parent.resolve().is_relative_to(store.root):
         raise ValueError("Evidence directory escapes archive root")
     parent.mkdir(parents=True, exist_ok=True)
@@ -149,7 +131,10 @@ def _save_evidence(store, fingerprint, payloads):
 
 
 def ingest(store, capture_dir, collection="likes"):
-    if collection not in ("likes", "reposts", "bookmarks"):
+    requested = [collection] if isinstance(collection, str) else collection
+    if not isinstance(requested, (list, tuple)) or not requested or any(
+        item not in ("likes", "reposts", "bookmarks") for item in requested
+    ):
         raise ValueError("Unsupported X collection")
     report, chosen, ranks, source_issues, global_issues, payloads, fingerprint = (
         _capture(capture_dir)
@@ -188,7 +173,7 @@ def ingest(store, capture_dir, collection="likes"):
         entry = data["entries"].get(eid)
         collections = list(
             dict.fromkeys(
-                [*(entry.get("collections", []) if entry else []), collection]
+                [*(entry.get("collections", []) if entry else []), *requested]
             )
         )
         selected_time = ranks[selected][2]
@@ -206,7 +191,7 @@ def ingest(store, capture_dir, collection="likes"):
         for tid in sorted(needed):
             rid = "x:" + tid
             source = chosen[tid]
-            candidate_assets = deepcopy(data["assets"])
+            candidate_assets = data["assets"].copy()
             candidate = from_capture(
                 source, candidate_assets, source_issues.get(tid, [])
             )
@@ -236,7 +221,7 @@ def ingest(store, capture_dir, collection="likes"):
                 if existing:
                     continue
             candidate["observed_at"] = ranks[tid][2].isoformat().replace("+00:00", "Z")
-            candidate["evidence"] = f"raw/evidence/captures/{fingerprint}"
+            candidate["evidence"] = f"{CAPTURES}/{fingerprint}"
             merged_records += candidate != existing
             data["records"][rid] = candidate
             data["assets"] = candidate_assets
@@ -252,6 +237,7 @@ def ingest(store, capture_dir, collection="likes"):
                 "ignored_stale": True,
                 "merged_records": merged_records,
                 "capture_state": entry["capture_state"],
+                "capture_issues": entry.get("capture_issues", {}),
             }
         members = (
             [selected_rid]
@@ -261,14 +247,15 @@ def ingest(store, capture_dir, collection="likes"):
         previous = entry["members"] if entry else []
         missing_previous = [rid for rid in previous if rid not in members]
         members.extend(missing_previous)
-        partial = (
-            report["status"] == "partial"
-            or unresolved
-            or missing_previous
-            or thread.missing_parent_ids
-            or thread.unresolved_author_ids
-            or any(data["records"][rid]["coverage"] == "partial" for rid in members)
-        )
+        capture_issues = {
+            "content": sorted(set(unresolved)),
+            "missing_parents": list(thread.missing_parent_ids),
+            "unobserved_previous_members": missing_previous,
+            "pending_pages": report.get("pending_page_ids", []),
+            "unresolved_authors": list(thread.unresolved_author_ids),
+            "partial_members": [rid for rid in members if data["records"][rid]["coverage"] == "partial"],
+        }
+        partial = report["status"] == "partial" or any(capture_issues.values())
         new_entry = {
             "record_id": selected_rid,
             "members": members,
@@ -278,12 +265,7 @@ def ingest(store, capture_dir, collection="likes"):
             "capture_state": "partial" if partial else "observed",
             "capture_scope": scope,
             "last_captured_at": selected_time.isoformat().replace("+00:00", "Z"),
-            "capture_issues": {
-                "missing_parents": list(thread.missing_parent_ids),
-                "unobserved_previous_members": missing_previous,
-                "pending_pages": report.get("pending_page_ids", []),
-                "content": sorted(set(unresolved)),
-            },
+            "capture_issues": capture_issues,
         }
         if entry:
             data["entries"][eid] = new_entry
@@ -296,5 +278,6 @@ def ingest(store, capture_dir, collection="likes"):
             "entry": eid,
             "members": len(members),
             "capture_state": new_entry["capture_state"],
+            "capture_issues": new_entry["capture_issues"],
             "needs_label": new_entry["label"] is None,
         }
