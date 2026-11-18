@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from knowledge_archive.adapters.x.capture import BrowserUnavailable, ChromeDevTools, capture_thread
+from knowledge_archive.adapters.x.capture import BrowserUnavailable, CaptureError, ChromeDevTools, capture_thread
 from knowledge_archive.adapters.x.ingest import ingest
 from knowledge_archive.adapters.x.sync import sync
 from knowledge_archive.core.store import Store, atomic_json, load_json
@@ -255,6 +255,43 @@ class SyncTests(unittest.TestCase):
         checkpoint = load_json(self.root / after["capture"] / "checkpoint.json")
         self.assertEqual(len(checkpoint["accepted"]), 1)
         self.assertEqual(summary["processed_this_invocation"], 0)
+
+    def test_confirmed_disconnect_excuses_only_transport_failures(self):
+        data = self.store.load()
+        for tid in ("101", "102"):
+            data["entries"][tid]["capture_state"] = "observed"
+        self.store.save(data)
+        state_path = self.root / "raw/sync-state.json"
+        original = {"count": 2, "status": "partial", "consecutive_failures": 2}
+        for error, charge in (
+            (subprocess.TimeoutExpired("evaluate_script", 45), False),
+            (ConnectionResetError("Browser socket closed"), False),
+            (ValueError("Invalid page data"), True),
+            (CaptureError("Selected post was not observed"), True),
+        ):
+            with self.subTest(error=type(error).__name__):
+                atomic_json(state_path, {
+                    "schema_version": 1, "profile": "example",
+                    "attempts": {"100": original}, "pending": {"100": ["likes"]},
+                })
+                browser = Browser([error])
+                with (
+                    patch("knowledge_archive.adapters.x.sync.discover", side_effect=self.discovery),
+                    patch.object(browser, "owns_page", side_effect=BrowserUnavailable("Chrome disconnected")),
+                ):
+                    summary = sync(self.store, browser)
+                state = load_json(state_path)
+                self.assertEqual(summary["stop_reason"], "browser_unavailable")
+                self.assertEqual(state["pending"], {"100": ["likes"]})
+                if charge:
+                    self.assertEqual(summary["processed_this_invocation"], 1)
+                    self.assertEqual(summary["paused"][0]["failure_reason"], str(error))
+                    self.assertEqual(state["attempts"]["100"]["consecutive_failures"], 3)
+                else:
+                    self.assertEqual(summary["processed_this_invocation"], 0)
+                    self.assertEqual(summary["paused"], [])
+                    self.assertEqual(state["attempts"]["100"], original)
+                    self.assertEqual(summary["failures"], [{"error": "Chrome disconnected"}])
 
     def test_completed_capture_is_ingested_when_cleanup_loses_browser(self):
         obs = observation(ids=("100",), target="100")

@@ -294,6 +294,7 @@ def _capture_locked(
         return None
     state["queue"] = list(queue)
     visited, failures = set(), []
+    transport_interrupted = False
     page_id = None
     token = "__knowledge_archive_" + uuid.uuid4().hex
     started = time.monotonic()
@@ -481,6 +482,7 @@ def _capture_locked(
     ) as error:
         report["status"] = "failed"
         report["error"] = str(error)
+        transport_interrupted = isinstance(error, (subprocess.TimeoutExpired, ConnectionError))
         if isinstance(error, BrowserUnavailable):
             report["stop_reason"] = "browser_unavailable"
         report["parse_error"] = isinstance(error, (ValueError, KeyError, TypeError))
@@ -513,6 +515,8 @@ def _capture_locked(
                 failures.append({"reason": "tab_cleanup_failed", "detail": str(error)})
                 if isinstance(error, BrowserUnavailable):
                     report["browser_error"] = str(error)
+                    if transport_interrupted:
+                        report["stop_reason"] = "browser_unavailable"
         if failures and report["status"] == "observed" and "browser_error" not in report:
             report["status"] = "partial"
         if thread is not None:
