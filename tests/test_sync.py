@@ -1,6 +1,7 @@
 from copy import deepcopy
 import fcntl
 import json
+import os
 import subprocess
 from pathlib import Path
 import tempfile
@@ -9,11 +10,57 @@ from unittest.mock import patch
 
 from knowledge_archive.adapters.x.capture import BrowserUnavailable, CaptureError, ChromeDevTools, capture_thread
 from knowledge_archive.adapters.x.ingest import ingest
-from knowledge_archive.adapters.x.sync import sync
-from knowledge_archive.core.store import Store, atomic_json, load_json
+from knowledge_archive.adapters.x.sync import _archived_recent_ids, sync
+from knowledge_archive.core.store import Store, atomic_json, digest, load_json
 from test_engine import example
 from test_capture import Browser, observation
 from test_ingest import source
+
+
+def collection_frame(collection, ids, profile="example"):
+    return {
+        "schema_version": 1,
+        "profile": profile,
+        "collection": collection,
+        "page_url": f"https://x.com/{profile}/{collection}",
+        "page_state": "content",
+        "issues": [],
+        "visible_ids": ids,
+        "selected_ids": ids,
+    }
+
+
+class CollectionBrowser:
+    def __init__(self, **observations):
+        self.observations = {name: iter(frames) for name, frames in observations.items()}
+        self.pages = {}
+        self.events = []
+        self.next_page = 1
+
+    def call(self, tool, *args):
+        if tool == "new_page":
+            collection = args[0].rsplit("/", 1)[-1]
+            self.pages[self.next_page] = collection
+            self.next_page += 1
+            self.events.append(("open", collection))
+        elif tool == "close_page":
+            del self.pages[int(args[0])]
+        elif tool != "list_pages":
+            raise AssertionError(tool)
+        return {"pages": [{"id": page} for page in self.pages]}
+
+    def evaluate(self, page, script):
+        if "Object.defineProperty" in script:
+            return {"owned": True}
+        collection = self.pages[page]
+        self.events.append(("observe", collection))
+        result = next(self.observations[collection])
+        if isinstance(result, BaseException):
+            raise result
+        return result if isinstance(result, dict) else collection_frame(collection, result)
+
+    def owns_page(self, page, token):
+        return page in self.pages
 
 
 class SyncTests(unittest.TestCase):
@@ -62,7 +109,7 @@ class SyncTests(unittest.TestCase):
         atomic_json(output / "report.json", report)
         return report
 
-    def ingest(self, store, directory, collections):
+    def ingest(self, store, directory, collections, **options):
         tid = load_json(directory / "report.json")["selected_id"]
         data = store.load()
         entry = data["entries"][tid]
@@ -83,6 +130,266 @@ class SyncTests(unittest.TestCase):
             patch("knowledge_archive.adapters.x.sync.ingest", side_effect=self.ingest),
         ):
             return sync(self.store, object(), **kwargs)
+
+    def add_observed_relations(self, ids, collections):
+        data = self.store.load()
+        for tid in ids:
+            rid = "x:" + tid
+            data["records"][rid] = {**data["records"]["x:100"], "source_id": tid}
+            data["entries"][tid] = {
+                **data["entries"]["100"], "record_id": rid, "members": [rid],
+                "capture_state": "observed", "collections": collections,
+            }
+        self.store.save(data)
+
+    def save_discovery_evidence(self, collection, frames, *, report_name="legacy"):
+        directory = self.root / "raw/evidence/discovery" / report_name / (collection + "-example")
+        directory.mkdir(parents=True)
+        report = {
+            "schema_version": 1, "profile": "example", "collection": collection,
+            "status": "partial", "ids": [], "observation_files": [], "observation_hashes": {},
+        }
+        for i, frame in enumerate(frames):
+            name = f"observation-{i:04}.json"
+            atomic_json(directory / name, frame)
+            report["ids"].extend(frame["selected_ids"])
+            report["observation_files"].append(name)
+            report["observation_hashes"][name] = digest(directory / name)
+        atomic_json(directory / "report.json", report)
+        return directory
+
+    def test_legacy_evidence_seeds_only_reachable_verified_relations(self):
+        known = [str(i) for i in range(200, 220)]
+        self.add_observed_relations(known, ["likes", "reposts"])
+        self.save_discovery_evidence("likes", [collection_frame("likes", [*known, "999"])])
+        corrupt = self.save_discovery_evidence("reposts", [collection_frame("reposts", known)])
+        atomic_json(corrupt / "observation-0000.json", collection_frame("reposts", ["100"]))
+        self.save_discovery_evidence(
+            "reposts", [collection_frame("reposts", known, profile="other")],
+            report_name="other",
+        )
+        self.assertEqual(
+            _archived_recent_ids(self.store, "example", "reposts", {*known, "100"}, 30),
+            set(),
+        )
+        browser = CollectionBrowser(likes=[known], reposts=[known])
+        with (
+            patch("knowledge_archive.adapters.x.sync.capture_thread", side_effect=self.capture),
+            patch("knowledge_archive.adapters.x.sync.ingest", side_effect=self.ingest),
+        ):
+            result = sync(self.store, browser, max_entries=1, scan_scrolls=0)
+        self.assertTrue(result["discoveries"]["likes"]["recent_observed"])
+        self.assertEqual(result["discoveries"]["likes"]["new_count"], 0)
+        self.assertFalse(result["discoveries"]["reposts"]["recent_observed"])
+        self.assertEqual(result["discoveries"]["reposts"]["new_count"], 0)
+        self.assertFalse(result["recent_no_changes"])
+        self.assertNotIn("999", load_json(self.root / "raw/sync-state.json")["recent"]["likes"])
+        self.assertEqual(result["curation_entry_ids"], [])
+
+    def test_both_heads_precede_history_and_new_repost_of_liked_post_is_prioritized(self):
+        recent = [str(i) for i in range(200, 220)]
+        older = [str(i) for i in range(300, 320)]
+        self.add_observed_relations([*recent, *older], ["likes", "reposts"])
+        self.add_observed_relations(["600"], ["likes"])
+        state_path = self.root / "raw/sync-state.json"
+        atomic_json(state_path, {
+            "schema_version": 1, "profile": "example", "pending": {}, "attempts": {},
+            "recent": {"likes": recent, "reposts": recent},
+            "scans": {"likes": {"known_ids": older, "depth": 2}},
+        })
+        browser = CollectionBrowser(
+            likes=[recent, ["777"], older], reposts=[["600", *recent]],
+        )
+        with (
+            patch("knowledge_archive.adapters.x.sync.capture_thread", side_effect=self.capture),
+            patch("knowledge_archive.adapters.x.sync.ingest", side_effect=self.ingest),
+        ):
+            result = sync(self.store, browser, max_entries=1, scan_scrolls=1)
+        self.assertEqual(browser.events, [
+            ("open", "likes"), ("observe", "likes"),
+            ("open", "reposts"), ("observe", "reposts"),
+            ("observe", "likes"), ("observe", "likes"),
+        ])
+        self.assertFalse(browser.pages)
+        self.assertTrue(result["discoveries"]["reposts"]["recent_observed"])
+        self.assertEqual(result["discoveries"]["reposts"]["new_count"], 1)
+        self.assertEqual(result["discoveries"]["likes"]["count"], 41)
+        self.assertEqual(self.seen, [("600", False)])
+        self.assertEqual(result["curation_entry_ids"], [])
+        state = load_json(state_path)
+        self.assertEqual(state["pending"], {"777": ["likes"]})
+        self.assertIn("600", state["recent"]["reposts"])
+        self.assertNotIn("likes", state["scans"])
+
+    def test_first_head_queue_survives_interruption_before_other_head_and_resume(self):
+        recent = [str(i) for i in range(200, 220)]
+        self.add_observed_relations(recent, ["likes", "reposts"])
+        self.add_observed_relations(["600"], ["reposts"])
+        state_path = self.root / "raw/sync-state.json"
+        atomic_json(state_path, {
+            "schema_version": 1, "profile": "example", "pending": {}, "attempts": {},
+            "recent": {"likes": recent, "reposts": recent},
+            "scans": {"likes": {"known_ids": recent, "depth": 2}},
+        })
+        run_id = "a" * 32
+        interrupted = CollectionBrowser(
+            likes=[["600", *recent]], reposts=[KeyboardInterrupt()],
+        )
+        with self.assertRaises(KeyboardInterrupt):
+            sync(self.store, interrupted, run_id=run_id)
+        self.assertFalse(interrupted.pages)
+        saved = load_json(state_path)
+        self.assertEqual(saved["pending"], {"600": ["likes"]})
+        self.assertIn("600", saved["recent"]["likes"])
+        self.assertEqual(saved["scans"]["likes"]["depth"], 2)
+        resumed = CollectionBrowser(
+            likes=[["600", *recent], ["600", *recent], ["600", *recent]],
+            reposts=[recent],
+        )
+        with (
+            patch("knowledge_archive.adapters.x.sync.capture_thread", side_effect=self.capture),
+            patch("knowledge_archive.adapters.x.sync.ingest", side_effect=self.ingest),
+        ):
+            result = sync(self.store, resumed, resume=run_id, max_entries=1, scan_scrolls=1)
+        self.assertEqual(result["discoveries"]["likes"]["new_count"], 0)
+        self.assertTrue(result["recent_no_changes"])
+        self.assertEqual(self.seen, [("600", False)])
+
+    def test_unbridged_clean_head_seeds_next_round_without_replacing_history(self):
+        recent = [str(i) for i in range(200, 220)]
+        unseen = [str(i) for i in range(300, 345)]
+        self.add_observed_relations(recent, ["likes", "reposts"])
+        state_path = self.root / "raw/sync-state.json"
+        history = {"known_ids": recent, "depth": 1}
+        atomic_json(state_path, {
+            "schema_version": 1, "profile": "example", "pending": {}, "attempts": {},
+            "recent": {"likes": recent, "reposts": recent},
+            "scans": {"likes": history},
+        })
+        with patch("knowledge_archive.adapters.x.sync.capture_thread", side_effect=RuntimeError("offline")):
+            first = sync(self.store, CollectionBrowser(likes=[unseen, unseen], reposts=[recent]),
+                         max_entries=1, scan_scrolls=0)
+            self.assertFalse(first["recent_no_changes"])
+            self.assertFalse(first["discoveries"]["likes"]["recent_observed"])
+            self.assertEqual(first["discoveries"]["likes"]["new_count"], len(unseen))
+            saved = load_json(state_path)
+            self.assertEqual(saved["recent"]["likes"], unseen[:40])
+            self.assertEqual(saved["scans"]["likes"], history)
+            self.assertEqual(set(saved["pending"]), set(unseen))
+
+            second = sync(self.store, CollectionBrowser(likes=[unseen, unseen], reposts=[recent]),
+                          max_entries=1, scan_scrolls=0)
+            self.assertTrue(second["recent_no_changes"])
+            self.assertTrue(second["discoveries"]["likes"]["recent_observed"])
+            self.assertEqual(second["discoveries"]["likes"]["new_count"], 0)
+            self.assertEqual(second["discoveries"]["likes"]["status"], "partial")
+            self.assertEqual(load_json(state_path)["scans"]["likes"], history)
+
+    def test_unbridged_head_with_extraction_failure_does_not_seed_next_round(self):
+        old = [str(i) for i in range(200, 220)]
+        unseen = [str(i) for i in range(300, 320)]
+        self.add_observed_relations(old, ["likes", "reposts"])
+        state_path = self.root / "raw/sync-state.json"
+        atomic_json(state_path, {
+            "schema_version": 1, "profile": "example", "pending": {}, "attempts": {},
+            "recent": {"likes": old, "reposts": old},
+        })
+        invalid = {**collection_frame("likes", ["999"]), "issues": ["unresolved_tweet_element"]}
+        browser = CollectionBrowser(likes=[unseen, invalid], reposts=[old])
+        with patch("knowledge_archive.adapters.x.sync.capture_thread", side_effect=RuntimeError("offline")):
+            result = sync(self.store, browser, max_entries=1, scan_scrolls=1)
+        self.assertFalse(result["discoveries"]["likes"]["recent_observed"])
+        self.assertEqual(result["discoveries"]["likes"]["recent_count"], len(unseen))
+        self.assertEqual(load_json(state_path)["recent"]["likes"], old)
+
+    def test_history_continues_unresolved_head_and_recovers_from_lost_recent_anchor(self):
+        recent = [str(i) for i in range(200, 220)]
+        older = [str(i) for i in range(300, 320)]
+        self.add_observed_relations([*recent, *older], ["likes", "reposts"])
+        state_path = self.root / "raw/sync-state.json"
+        atomic_json(state_path, {
+            "schema_version": 1, "profile": "example", "pending": {}, "attempts": {},
+            "recent": {"likes": recent, "reposts": recent},
+            "scans": {"likes": {"known_ids": older, "depth": 2}},
+        })
+        browser = CollectionBrowser(
+            likes=[recent[1:], ["777"], ["778"], older], reposts=[recent],
+        )
+        with patch("knowledge_archive.adapters.x.sync.capture_thread", side_effect=RuntimeError("offline")):
+            result = sync(self.store, browser, max_entries=1, scan_scrolls=1)
+        self.assertEqual(browser.events, [
+            ("open", "likes"), ("observe", "likes"), ("observe", "likes"),
+            ("open", "reposts"), ("observe", "reposts"),
+            ("observe", "likes"), ("observe", "likes"),
+        ])
+        likes = result["discoveries"]["likes"]
+        self.assertTrue(likes["recent_observed"])
+        self.assertEqual(likes["new_count"], 2)
+        self.assertFalse(result["recent_no_changes"])
+        saved = load_json(state_path)
+        self.assertEqual(saved["pending"], {"777": ["likes"], "778": ["likes"]})
+        self.assertEqual(saved["recent"]["likes"], [*recent[1:], "777", "778", *older[:-1]])
+        self.assertNotIn("likes", saved["scans"])
+
+    def verify_import_interruption(self, committed):
+        data = self.store.load()
+        data["entries"]["101"]["label"] = None  # Unrelated legacy curation backlog.
+        self.store.save(data)
+        before = digest(self.store.path)
+        obs = observation(ids=("100",), target="100")
+        record = source()
+        record["media"] = [{"type": "photo", "image_url": "https://example.com/image.jpg"}]
+        obs["records"] = [record]
+        run_id = "b" * 32
+        replace = os.replace
+
+        def interrupt_at_archive_replace(source_path, target):
+            if Path(target) != self.store.path:
+                return replace(source_path, target)
+            if committed:
+                replace(source_path, target)
+            raise KeyboardInterrupt()
+
+        with (
+            patch("knowledge_archive.adapters.x.sync.discover", side_effect=self.discovery),
+            patch("knowledge_archive.core.store.os.replace", side_effect=interrupt_at_archive_replace),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                sync(self.store, Browser([obs] * 3), max_entries=1, run_id=run_id)
+        path = self.root / ".archive/sync" / run_id / "run.json"
+        run = load_json(path)
+        marker = run["pending_import"]
+        self.assertNotIn("curation_entry_ids", run)
+        self.assertEqual(marker["curation_entry_ids"], ["100"])
+        self.assertEqual(len(marker["new_asset_ids"]), 1)
+        self.assertTrue(marker["archive_changed"])
+        self.assertEqual(marker["before_archive_sha256"], before)
+        self.assertEqual(digest(self.store.path), marker["archive_sha256"] if committed else before)
+
+        self.run_sync(resume=run_id, max_entries=1)
+        recovered = load_json(path)
+        self.assertNotIn("pending_import", recovered)
+        self.assertEqual(recovered.get("curation_entry_ids", []), ["100"] if committed else [])
+        self.assertEqual(recovered.get("new_asset_ids", []), marker["new_asset_ids"] if committed else [])
+
+    def test_archive_commit_receipt_recovers_if_interrupted_after_replace(self):
+        self.verify_import_interruption(committed=True)
+
+    def test_archive_commit_receipt_is_discarded_if_interrupted_before_replace(self):
+        self.verify_import_interruption(committed=False)
+
+    def test_browser_subprocesses_respect_sync_deadline(self):
+        client = ChromeDevTools(["synthetic-cli"])
+        client.deadline = 101.0
+        with (
+            patch("knowledge_archive.adapters.x.capture.time.monotonic", return_value=100.5),
+            patch("knowledge_archive.adapters.x.capture.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "{}", "")) as process,
+        ):
+            client.call("list_pages")
+        self.assertEqual(process.call_args.kwargs["timeout"], 0.5)
+        with patch("knowledge_archive.adapters.x.capture.time.monotonic", return_value=101.0):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                client.call("list_pages")
 
     def test_bounded_runs_do_not_starve_later_history(self):
         first = self.run_sync(max_entries=1)

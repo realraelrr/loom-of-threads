@@ -103,6 +103,27 @@ class IngestTests(unittest.TestCase):
         )
         return path
 
+    def test_curation_receipt_marks_entry_and_content_changes_only(self):
+        first = ingest(self.store, self.capture("initial"))
+        self.assertTrue(first["curation_changed"])
+        self.assertTrue(first["archive_changed"])
+        self.assertEqual(first["new_asset_ids"], [])
+        repost = ingest(
+            self.store, self.capture("repost", observed="2026-11-06T00:00:00Z"), "reposts"
+        )
+        self.assertFalse(repost["curation_changed"])
+        self.assertTrue(repost["archive_changed"])
+        identical = ingest(
+            self.store, self.capture("refreshed", observed="2026-11-07T00:00:00Z")
+        )
+        self.assertFalse(identical["curation_changed"])
+        self.assertFalse(identical["archive_changed"])
+        changed = ingest(
+            self.store, self.capture("edited", source("new body"), observed="2026-11-08T00:00:00Z")
+        )
+        self.assertTrue(changed["curation_changed"])
+        self.assertTrue(changed["archive_changed"])
+
     def test_multi_collection_import_validates_all_names_before_writing(self):
         capture = self.capture("collections")
         before = digest(self.store.path)

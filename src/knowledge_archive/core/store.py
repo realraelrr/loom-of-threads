@@ -25,7 +25,7 @@ def digest(path):
     return h.hexdigest()
 
 
-def atomic_json(path, value):
+def atomic_json(path, value, *, before_replace=None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix="." + path.name, dir=path.parent)
@@ -35,6 +35,8 @@ def atomic_json(path, value):
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
+        if before_replace is not None:
+            before_replace(digest(tmp))
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
@@ -103,12 +105,12 @@ class Store:
     def load(self):
         return self.snapshot()[0]
 
-    def save(self, data, expected_hash=None):
+    def save(self, data, expected_hash=None, *, before_replace=None):
         if expected_hash is not None and digest(self.path) != expected_hash:
             raise RuntimeError(
                 "Archive changed during this operation; refusing to overwrite edits"
             )
-        atomic_json(self.path, data)
+        atomic_json(self.path, data, before_replace=before_replace)
 
     def asset_path(self, asset):
         name = asset["file"]

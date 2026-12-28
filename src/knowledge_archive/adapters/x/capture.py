@@ -59,14 +59,20 @@ class ChromeDevTools:
         self.command = command
         self.calls = 0
         self.response_bytes = 0
+        self.deadline = None
 
     def call(self, tool: str, *args: str) -> dict:
+        timeout = 45
+        if self.deadline is not None:
+            timeout = min(timeout, self.deadline - time.monotonic())
+            if timeout <= 0:
+                raise subprocess.TimeoutExpired(tool, 0)
         self.calls += 1
         result = subprocess.run(
             [*self.command, tool, *args, "--output-format=json"],
             capture_output=True,
             text=True,
-            timeout=45,
+            timeout=timeout,
         )
         self.response_bytes += len(result.stdout.encode("utf-8"))
         if result.returncode:

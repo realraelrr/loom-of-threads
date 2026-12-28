@@ -51,6 +51,7 @@ def execute(args):
             scan_scrolls=args.scan_scrolls,
             max_total_scrolls=args.max_total_scrolls,
             resume=args.resume,
+            run_id=args.run_id,
         )
     if args.command == "migrate-x":
         from .adapters.x.migrate import migrate
@@ -167,6 +168,7 @@ def main(argv=None):
     p.add_argument("--scan-scrolls", type=int, default=30)
     p.add_argument("--max-total-scrolls", type=int, default=80)
     p.add_argument("--resume", metavar="RUN_ID")
+    p.add_argument("--run-id", metavar="RUN_ID", help="Use a fresh caller-supplied run ID")
     p.add_argument("--devtools-command", nargs="+", default=["chrome-devtools"])
     p = sub.add_parser("watermark")
     p.add_argument("--collection", default="likes")

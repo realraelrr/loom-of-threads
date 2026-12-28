@@ -12,6 +12,9 @@ from .capture import BrowserUnavailable, CaptureError, page_ids
 from ...core.store import atomic_json, digest
 
 
+OVERLAP = 20
+
+
 def collection_script(profile, collection, token, scroll=False):
     reader = (
         files(__package__).joinpath("read_collection.js").read_text(encoding="utf-8")
@@ -53,7 +56,29 @@ def discover(
     known_ids,
     max_scrolls=40,
     max_seconds=180,
-    overlap=20,
+    overlap=OVERLAP,
+    *,
+    recent_ids=None,
+    recent_scrolls=0,
+    history_depth=0,
+    staged=False,
+):
+    scan = _scan_collection(
+        client, profile, collection, output, known_ids, max_scrolls, max_seconds,
+        overlap, recent_ids, recent_scrolls, history_depth,
+    )
+    if staged:
+        return scan
+    try:
+        while True:
+            next(scan)
+    except StopIteration as finished:
+        return finished.value
+
+
+def _scan_collection(
+    client, profile, collection, output, known_ids, max_scrolls, max_seconds,
+    overlap, recent_ids, recent_scrolls, history_depth,
 ):
     """Save evidence and return only IDs/report; never claim platform completeness.
 
@@ -86,7 +111,12 @@ def discover(
         "stop_reason": "interrupted",
     }
     page_id = None
-    seen, visible, consecutive, idle = set(), set(), 0, 0
+    seen, visible, consecutive, recent_consecutive, idle = set(), set(), 0, 0, 0
+    recent_done = recent_ids is None
+    history_done = False
+    head_checkpointed = False
+    if not recent_done:
+        report.update(recent_ids=[], recent_observed=False, recent_reliable=False)
     try:
         before = page_ids(client)
         url = f"https://x.com/{profile}/{collection}"
@@ -136,16 +166,48 @@ def discover(
             new_visible = set(obs["visible_ids"]) - visible
             visible.update(obs["visible_ids"])
             idle = 0 if new_visible else idle + 1
+            recent_overlap = False
             for tid in obs["selected_ids"]:
                 if tid in seen:
                     continue
                 seen.add(tid)
                 report["ids"].append(tid)
                 consecutive = consecutive + 1 if tid in known else 0
-            if consecutive >= overlap and not report["failures"]:
+                if not recent_done:
+                    recent_consecutive = recent_consecutive + 1 if tid in recent_ids else 0
+                    recent_overlap |= recent_consecutive >= overlap
+            if step >= history_depth and consecutive >= overlap and not report["failures"]:
+                history_done = True
+            if not recent_done:
+                if not report["failures"]:
+                    report["recent_ids"] = report["ids"].copy()
+                    report["recent_reliable"] = True
+                    # An older verified overlap can bridge churn in a previously
+                    # initialized head, provided every intervening frame was read.
+                    report["recent_observed"] = recent_overlap or (
+                        len(recent_ids) >= overlap and history_done
+                    )
+                recent_done = (
+                    report["recent_observed"] or bool(report["failures"])
+                    or (history_done and len(recent_ids) < overlap)
+                )
+            if history_done and recent_done:
                 report["status"] = "observed"
                 report["stop_reason"] = "known_overlap"
                 break
+            if not head_checkpointed and recent_ids is not None and (
+                recent_done or step >= recent_scrolls
+            ):
+                # Park the same tab while the other source observes its head.
+                # If the bridge was still out of reach, history keeps looking.
+                atomic_json(output / "report.json", report)
+                head_checkpointed = True
+                parked_at = time.monotonic()
+                continue_history = yield report
+                started += time.monotonic() - parked_at
+                if continue_history is False:
+                    report["stop_reason"] = "history_deferred"
+                    break
             if idle >= 3:
                 report["stop_reason"] = "stalled_viewport"
                 break
@@ -181,6 +243,8 @@ def discover(
                     report["browser_error"] = str(error)
         if report["failures"] and report["status"] == "observed" and "browser_error" not in report:
             report["status"] = "partial"
+        if report["status"] == "failed" and recent_ids is not None and not head_checkpointed:
+            report.update(recent_ids=[], recent_observed=False, recent_reliable=False)
         report["failures"] = list(dict.fromkeys(report["failures"]))
         report["elapsed_seconds"] = round(time.monotonic() - started, 2)
         atomic_json(output / "report.json", report)

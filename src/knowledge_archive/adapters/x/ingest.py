@@ -130,7 +130,7 @@ def _save_evidence(store, fingerprint, payloads):
         os.rename(staging, destination)
 
 
-def ingest(store, capture_dir, collection="likes"):
+def ingest(store, capture_dir, collection="likes", *, before_commit=None):
     requested = [collection] if isinstance(collection, str) else collection
     if not isinstance(requested, (list, tuple)) or not requested or any(
         item not in ("likes", "reposts", "bookmarks") for item in requested
@@ -154,6 +154,19 @@ def ingest(store, capture_dir, collection="likes"):
     selected_rid = "x:" + selected
     with store.writer():
         data, expected = store.snapshot()
+
+        def commit(result):
+            validate(data, store)
+            _save_evidence(store, fingerprint, payloads)
+            if before_commit is not None and result["archive_changed"]:
+                store.save(
+                    data, expected,
+                    before_replace=lambda after: before_commit(result, expected, after),
+                )
+            else:
+                store.save(data, expected)
+            return result
+
         if any(
             deleted["source"] == "x" and deleted["source_id"] == selected
             for deleted in data.get("deleted_entries", {}).values()
@@ -188,6 +201,8 @@ def ingest(store, capture_dir, collection="likes"):
             needed = {selected}
             unresolved.append("older_selection_observation")
         merged_records = 0
+        changed_records = set()
+        previous_assets = data["assets"].keys()
         for tid in sorted(needed):
             rid = "x:" + tid
             source = chosen[tid]
@@ -223,22 +238,28 @@ def ingest(store, capture_dir, collection="likes"):
             candidate["observed_at"] = ranks[tid][2].isoformat().replace("+00:00", "Z")
             candidate["evidence"] = f"{CAPTURES}/{fingerprint}"
             merged_records += candidate != existing
+            content_fields = ("title", "blocks", "is_document", "reply_to")
+            if existing is None or any(candidate.get(k) != existing.get(k) for k in content_fields):
+                changed_records.add(rid)
             data["records"][rid] = candidate
             data["assets"] = candidate_assets
         if stale_selected and entry is not None:
             # Record observations have independent clocks. The older selection
             # cannot revise entry membership or clear its newer capture gaps.
+            metadata_changed = entry["collections"] != collections
             entry["collections"] = collections
-            validate(data, store)
-            _save_evidence(store, fingerprint, payloads)
-            store.save(data, expected)
-            return {
+            return commit({
                 "entry": eid,
                 "ignored_stale": True,
+                "curation_changed": bool(changed_records.intersection(
+                    [*entry["members"], *entry.get("context", [])]
+                )),
+                "archive_changed": bool(metadata_changed or changed_records),
+                "new_asset_ids": sorted(data["assets"].keys() - previous_assets),
                 "merged_records": merged_records,
                 "capture_state": entry["capture_state"],
                 "capture_issues": entry.get("capture_issues", {}),
-            }
+            })
         members = (
             [selected_rid]
             if stale_selected
@@ -267,17 +288,27 @@ def ingest(store, capture_dir, collection="likes"):
             "last_captured_at": selected_time.isoformat().replace("+00:00", "Z"),
             "capture_issues": capture_issues,
         }
+        needed_rids = {"x:" + tid for tid in needed}
+        curation_changed = (
+            entry is None
+            or any(new_entry[key] != entry.get(key, []) for key in ("members", "context"))
+            or bool(changed_records.intersection(needed_rids))
+        )
+        archive_changed = curation_changed or any(
+            new_entry[key] != entry.get(key)
+            for key in ("collections", "capture_state", "capture_scope", "capture_issues")
+        )
         if entry:
             data["entries"][eid] = new_entry
         else:
             data["entries"] = {eid: new_entry, **data["entries"]}
-        validate(data, store)
-        _save_evidence(store, fingerprint, payloads)
-        store.save(data, expected)
-        return {
+        return commit({
             "entry": eid,
             "members": len(members),
             "capture_state": new_entry["capture_state"],
             "capture_issues": new_entry["capture_issues"],
             "needs_label": new_entry["label"] is None,
-        }
+            "curation_changed": curation_changed,
+            "archive_changed": archive_changed,
+            "new_asset_ids": sorted(data["assets"].keys() - previous_assets),
+        })
