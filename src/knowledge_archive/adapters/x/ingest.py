@@ -14,6 +14,17 @@ from ...core.model import validate, timestamp
 from ...core.store import unique_object
 
 
+def post_identity(url):
+    if not url:
+        return None
+    parsed = urlsplit(url)
+    if parsed.hostname in {"x.com", "www.x.com", "twitter.com", "www.twitter.com"}:
+        match = re.fullmatch(r"/(?:[A-Za-z0-9_]{1,15}|i/web)/status/([0-9]+)/?", parsed.path)
+        if match:
+            return "x", match[1]
+    return None
+
+
 def _capture(capture_dir):
     """Parse, hash and preserve the same bytes, even if the caller resumes capture."""
     capture_dir = Path(capture_dir).resolve()
@@ -133,7 +144,7 @@ def _save_evidence(store, fingerprint, payloads):
 def ingest(store, capture_dir, collection="likes", *, before_commit=None):
     requested = [collection] if isinstance(collection, str) else collection
     if not isinstance(requested, (list, tuple)) or not requested or any(
-        item not in ("likes", "reposts", "bookmarks") for item in requested
+        item not in ("likes", "reposts", "bookmarks", "manual") for item in requested
     ):
         raise ValueError("Unsupported X collection")
     report, chosen, ranks, source_issues, global_issues, payloads, fingerprint = (
@@ -156,6 +167,12 @@ def ingest(store, capture_dir, collection="likes", *, before_commit=None):
         data, expected = store.snapshot()
 
         def commit(result):
+            if result.get("curation_changed") and data["entries"][result["entry"]].get("label"):
+                data["entries"][result["entry"]]["curation_dirty"] = True
+            if changed_records:
+                for other in data["entries"].values():
+                    if other.get("label") and changed_records.intersection(other["members"] + other.get("context", [])):
+                        other["curation_dirty"] = True
             validate(data, store)
             _save_evidence(store, fingerprint, payloads)
             if before_commit is not None and result["archive_changed"]:
@@ -163,7 +180,7 @@ def ingest(store, capture_dir, collection="likes", *, before_commit=None):
                     data, expected,
                     before_replace=lambda after: before_commit(result, expected, after),
                 )
-            else:
+            elif result["archive_changed"] or result["merged_records"]:
                 store.save(data, expected)
             return result
 
@@ -233,7 +250,7 @@ def ingest(store, capture_dir, collection="likes", *, before_commit=None):
                 raise ValueError("Confirmed reply relationship changed")
             if candidate["coverage"] == "partial":
                 unresolved.extend(f"{tid}:{issue}" for issue in candidate["issues"])
-                if existing:
+                if existing and "manual_link_only" not in existing.get("issues", []):
                     continue
             candidate["observed_at"] = ranks[tid][2].isoformat().replace("+00:00", "Z")
             candidate["evidence"] = f"{CAPTURES}/{fingerprint}"
@@ -278,6 +295,7 @@ def ingest(store, capture_dir, collection="likes", *, before_commit=None):
         }
         partial = report["status"] == "partial" or any(capture_issues.values())
         new_entry = {
+            **(entry or {}),
             "record_id": selected_rid,
             "members": members,
             "context": [] if stale_selected else ["x:" + t for t in thread.context_ids],
@@ -305,6 +323,7 @@ def ingest(store, capture_dir, collection="likes", *, before_commit=None):
         return commit({
             "entry": eid,
             "members": len(members),
+            "merged_records": merged_records,
             "capture_state": new_entry["capture_state"],
             "capture_issues": new_entry["capture_issues"],
             "needs_label": new_entry["label"] is None,

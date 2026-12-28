@@ -25,27 +25,30 @@ def collection_script(profile, collection, token, scroll=False):
         + json.dumps(token)
         + ']!==true)throw new Error("Discovery tab ownership lost");'
     )
-    movement = "window.scrollBy(0,window.innerHeight*0.75);" if scroll else ""
-    return (
-        "async () => {"
-        + guard
-        + "const read=("
-        + reader
-        + ");"
-        + movement
-        + "const deadline=Date.now()+"
-        + ("2000" if scroll else "10000")
-        + ";let result;"
-        + "do {await new Promise(r=>setTimeout(r,250));result=read("
-        + args
-        + ");"
-        + (
-            'if(result.page_state!=="content"&&result.page_state!=="unresolved"&&result.page_state!=="unresolved_account")break;'
-            if scroll
-            else 'if(!["unresolved","unresolved_account"].includes(result.page_state))break;'
-        )
-        + "}while(Date.now()<deadline);return result;}"
-    )
+    prefix = "async () => {" + guard + "const read = () => (" + reader + ")(" + args + ");"
+    if scroll:
+        return prefix + """
+          const before = new Set(read().visible_ids), deadline = Date.now()+9000;
+          let result;
+          do {
+            window.scrollBy({top: window.innerHeight*.75, behavior:"instant"});
+            await new Promise(r => setTimeout(r, 350));
+            result = read();
+            if (result.page_state !== "content" || result.issues.length ||
+                result.visible_ids.some(id => !before.has(id))) break;
+          } while (Date.now() < deadline);
+          return result;
+        }"""
+    return prefix + """
+        const deadline=Date.now()+10000;
+        let result;
+        do {
+            await new Promise(r=>setTimeout(r,250));
+            result=read();
+            if(!["unresolved","unresolved_account"].includes(result.page_state))break;
+        }while(Date.now()<deadline);
+        return result;
+    }"""
 
 
 def discover(

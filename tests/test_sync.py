@@ -158,6 +158,94 @@ class SyncTests(unittest.TestCase):
         atomic_json(directory / "report.json", report)
         return directory
 
+    def test_recent_uses_verified_second_relation_and_leaves_history_untouched(self):
+        known = [str(i) for i in range(200, 220)]
+        self.add_observed_relations(known, ["likes", "reposts"])
+        self.add_observed_relations(["500"], ["likes"])
+        scans = {"reposts": {"known_ids": [], "depth": 40}}
+        state = {"schema_version": 1, "profile": "example", "attempts": {},
+                 "pending": {"700": ["likes"]}, "scans": scans,
+                 "recent": {"likes": known, "reposts": known}}
+        path = self.root / "raw/sync-state.json"
+        atomic_json(path, state)
+        browser = CollectionBrowser(likes=[known], reposts=[["500", *known]])
+        with patch("knowledge_archive.adapters.x.sync.capture_thread",
+                   side_effect=AssertionError("unnecessary detail")):
+            result = sync(self.store, browser, recent_only=True)
+        self.assertEqual(result["linked_without_capture"], ["500"])
+        self.assertEqual(result["processed_this_invocation"], 0)
+        self.assertEqual(result["remaining_recent"], 0)
+        self.assertEqual(load_json(path)["pending"], {"700": ["likes"]})
+        self.assertEqual(load_json(path)["scans"], scans)
+        entry = self.store.load()["entries"]["500"]
+        self.assertEqual(entry["collections"], ["likes", "reposts"])
+        self.assertTrue((self.root / entry["collection_evidence"]["reposts"] / "report.json").exists())
+        self.assertNotIn("curation_dirty", entry)
+
+    def test_unreadable_neighbour_does_not_discard_explicit_action_or_advance_head(self):
+        frame = collection_frame("likes", ["300"])
+        frame["issues"] = ["unresolved_viewer_action"]
+        browser = CollectionBrowser(likes=[frame], reposts=[[str(i) for i in range(200, 220)]])
+        known = [str(i) for i in range(200, 220)]
+        self.add_observed_relations(known, ["likes", "reposts"])
+        path = self.root / "raw/sync-state.json"
+        atomic_json(path, {"schema_version": 1, "profile": "example", "attempts": {}, "pending": {},
+                           "recent": {"likes": known, "reposts": known}})
+        with patch("knowledge_archive.adapters.x.sync.capture_thread", side_effect=RuntimeError("offline")) as capture:
+            result = sync(self.store, browser, recent_only=True)
+        self.assertEqual(capture.call_args.args[1], "300")
+        self.assertEqual(load_json(path)["pending"], {"300": ["likes"]})
+        self.assertEqual(load_json(path)["recent"]["likes"], known)
+        self.assertFalse(result["discoveries"]["likes"]["recent_observed"])
+        self.assertFalse(result["recent_no_changes"])
+
+    def test_interrupted_daily_entry_uses_same_single_slot(self):
+        known = [str(i) for i in range(200, 220)]
+        self.add_observed_relations(known, ["likes", "reposts"])
+        path = self.root / "raw/sync-state.json"
+        atomic_json(path, {"schema_version": 1, "profile": "example", "attempts": {}, "pending": {},
+                           "recent": {"likes": known, "reposts": known}})
+        browser = CollectionBrowser(likes=[["900", "901", *known]], reposts=[known])
+        run_id = "f" * 32
+
+        def interrupted(client, tid, output, **kwargs):
+            output.mkdir()
+            atomic_json(output / "checkpoint.json", {"selected_id": tid})
+            raise KeyboardInterrupt()
+
+        with (patch("knowledge_archive.adapters.x.sync.capture_thread", side_effect=interrupted),
+              self.assertRaises(KeyboardInterrupt)):
+            sync(self.store, browser, run_id=run_id, recent_only=True, max_entries=1)
+        with patch("knowledge_archive.adapters.x.sync.capture_thread", side_effect=RuntimeError("offline")) as capture:
+            sync(self.store, object(), resume=run_id, recent_only=True, max_entries=30)
+        capture.assert_called_once()
+        self.assertEqual(capture.call_args.args[1], "900")
+        self.assertTrue(capture.call_args.kwargs["resume"])
+
+    def test_recent_interruption_cannot_renew_budget_or_redo_heads(self):
+        known = [str(i) for i in range(200, 220)]
+        self.add_observed_relations(known, ["likes", "reposts"])
+        path = self.root / "raw/sync-state.json"
+        atomic_json(path, {"schema_version": 1, "profile": "example", "attempts": {}, "pending": {},
+                           "recent": {"likes": known, "reposts": known}})
+        browser = CollectionBrowser(likes=[["900", "901", *known]], reposts=[known])
+        run_id = "e" * 32
+        with (patch("knowledge_archive.adapters.x.sync.capture_thread",
+                    side_effect=[RuntimeError("transport"), KeyboardInterrupt()]),
+              self.assertRaises(KeyboardInterrupt)):
+            sync(self.store, browser, run_id=run_id, recent_only=True, max_entries=2, max_seconds=90)
+        progress = self.store.runtime / "sync" / run_id / "run.json"
+        record = load_json(progress)
+        self.assertEqual(len(record["failures"]), 1)
+        record["elapsed_seconds"] = 80
+        atomic_json(progress, record)
+        with patch("knowledge_archive.adapters.x.sync.capture_thread",
+                   side_effect=RuntimeError("transport")) as capture:
+            result = sync(self.store, object(), resume=run_id, recent_only=True, max_entries=30, max_seconds=1800)
+        self.assertEqual(result["processed_this_invocation"], 1)
+        self.assertLessEqual(capture.call_args.kwargs["max_seconds"], 10)
+        self.assertNotEqual(capture.call_args.args[1], record["failures"][0]["id"])
+
     def test_legacy_evidence_seeds_only_reachable_verified_relations(self):
         known = [str(i) for i in range(200, 220)]
         self.add_observed_relations(known, ["likes", "reposts"])

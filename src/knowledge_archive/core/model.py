@@ -119,7 +119,8 @@ def validate(data, store=None):
         for field in ("source", "source_id", "title"):
             require(isinstance(record.get(field), str), f"Invalid {field}: {rid}")
         require(bool(ID.fullmatch(rid)), f"Invalid record ID: {rid}")
-        web_url(record["url"])
+        if record["source"] != "local" or record.get("url"):
+            web_url(record["url"])
         if record["created_at"] is not None:
             timestamp(record["created_at"])
         if not isinstance(record.get("author"), dict) or not isinstance(
@@ -198,7 +199,8 @@ def validate(data, store=None):
             entry["record_id"] in data["records"], f"Missing selected record: {eid}"
         )
         require(
-            data["records"].get(entry["record_id"], {}).get("created_at") is not None,
+            data["records"].get(entry["record_id"], {}).get("created_at") is not None
+            or ("manual" in collections and entry.get("capture_state") == "partial"),
             f"Missing selected publication time: {eid}",
         )
         require(
@@ -211,6 +213,14 @@ def validate(data, store=None):
         )
         for rid in entry["members"] + entry.get("context", []):
             require(rid in data["records"], f"Missing member: {rid}")
+        local = entry.get("local", {})
+        if not isinstance(local, dict) or set(local) - {"title", "body", "note", "hidden", "pinned"}:
+            raise ValueError(f"Invalid local edits: {eid}")
+        for key, value in local.items():
+            if not isinstance(value, bool if key in ("hidden", "pinned") else str):
+                raise ValueError(f"Invalid local {key}: {eid}")
+        require(isinstance(entry.get("summary", ""), str), f"Invalid summary: {eid}")
+        require(isinstance(entry.get("curation_dirty", False), bool), f"Invalid change flag: {eid}")
         lab = entry.get("label")
         if lab is not None:
             if not isinstance(lab, dict):

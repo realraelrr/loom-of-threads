@@ -12,9 +12,9 @@ Loom of Threads 是可审计的本地 AI 知识库引擎。Agent 负责知识判
 - 官方 Chrome DevTools CLI 后端，有界滚动和特定“更多回复”按钮展开；逐观察保存证据，可校验后恢复。
 - 旧六文件 X 归档一次性迁移，原始文件不删除；显式保留历史采集缺口。
 - 媒体哈希验证、下载主机白名单、固定阅读目录与校验后增量更新。
-- SQLite `entries`、`records`、`members` 三张表，以及 Markdown 阅读视图。
+- SQLite 入口、来源和成员关系，支持日常检索、历史查询及 Markdown 阅读。
 
-支持已登录账号点赞、转发列表的有界增量扫描和历史补全；需要 Agent 完成分类与综述后再发布。调度由 Codex 等宿主承担。不能恢复 X 已删除、隐藏或无权查看的内容。`observed` 仅描述本次可见范围；`partial` 和预算耗尽必须作为缺口保留。
+原文入库即可查询。标签、自动摘要、离线媒体和 Markdown 可以随后补齐。日常扫描只追踪近期动作与未完成的近期详情。历史扫描单独启动。`observed` 只说明本次可见的内容，`partial` 保留预算或提取缺口。
 
 Python 包名为 `loom-of-threads`，主命令为 `loom`；已有 `knowledge-archive` 命令暂保留为同一入口，旧脚本可继续使用。
 
@@ -37,14 +37,26 @@ cp -R examples/demo /tmp/knowledge-archive-demo
 ```sh
 loom --root /path/to/archive check
 loom --root /path/to/archive pending
+loom --root /path/to/archive add '手写笔记' --title '标题'
+loom --root /path/to/archive add --url 'https://example.com/reference'
+loom --root /path/to/archive search '关键词' --collection manual
+loom --root /path/to/archive edit ENTRY_ID --body '本地整理' --note '我的备注'
+loom --root /path/to/archive hide ENTRY_ID
+loom --root /path/to/archive search --id ENTRY_ID --all
+loom --root /path/to/archive restore ENTRY_ID
+loom --root /path/to/archive edit ENTRY_ID --pin
 loom --root /path/to/archive label ENTRY_ID --l2 1.1 --ttl tactical --status active
 loom --root /path/to/archive synthesis 1.1 /path/to/bullets.json
 loom --root /path/to/archive audit --due-only
-loom --root /path/to/archive fetch
+loom --root /path/to/archive fetch --auto
 loom --root /path/to/archive build
 ```
 
-所有正式变更写进 `raw/archive.json`；证据位于 `raw/evidence/`，媒体位于 `media/`。构建先在临时目录完整生成并校验，再增量更新普通目录 `view/`，最后清理失效产物。生成/校验失败不影响旧视图；发布阶段失败可能留下混合版本，报错后重新 build 修复。不保留多代构建。`media/` 需要独立备份，远程 URL 不是永久备份。
+`raw/archive.json` 保存可编辑数据。`search` 默认使用 `daily_entries`，`--all` 包含历史和隐藏内容。`--id` 返回完整正文。来源检索默认使用 `daily_records`，需要全部原文时查 `records`。保留 `entries` 和 `members`，`related` 另记上下文和直接引用关系。手动保存同一 X 链接按来源 ID 去重。`edit` 修改 X 入口的本地版本，来源原文保持独立。
+
+短期信息从发表或最后一次有依据的复核起满 31 天退出日常查询。实务类满 91 天提示复核，满 105 天退出。长期信息不按年龄淘汰，休闲、过期、重复默认归入历史。`hide` 可用 `restore` 撤销。已到龄内容用 `edit ENTRY_ID --pin` 固定保留，用 `--no-pin` 恢复按规则显示。手工隐藏优先。时效只改变可见性。
+
+命令提交后刷新单个 SQLite 文件。持久索引尚未追上时，`loom search` 读取已提交快照，不占写锁。`build` 先发布索引，随后按文件更新阅读页和清单，Markdown 中断可以重新构建。未验证的媒体显示占位。`archive.toml` 顶层的可选整数 `auto_media_bytes` 限制 `fetch --auto`，按已保留文件计算，先图片后视频。显式 `fetch --asset ASSET_ID` 可按需取回，仍受单文件上限和主机限制。备份 `raw/`、`media/`、`archive.toml` 和恢复断点。
 
 当前使用单机写锁，并检查源文件变化以避免覆盖人工编辑；不要让多台机器同时修改同一云盘目录。
 
@@ -74,13 +86,15 @@ collections = ["likes", "reposts"]
 loom --root /path/to/archive sync-x --max-entries 20 --max-seconds 900
 # 同一运行被中断时，使用报告中的 run_id：
 loom --root /path/to/archive sync-x --resume RUN_ID
+# 需要补全历史时单独执行，续接此模式也带上 --history
+loom --root /path/to/archive sync-x --history --max-entries 20 --max-seconds 900
 ```
 
 扫描核对当前登录账号，依据显式点赞/转发状态收录；普通自发帖、推荐广告和其他人的回复不会因此成为收藏。扫描证据保存于 `raw/evidence/discovery/`，权威扫描进度在 `raw/sync-state.json`，运行明细与可恢复抓取在 `.archive/sync/`。缺口基线与每条尝试次数跨运行保留，防止部分扫描推进水位后漏抓，也防止一个失败条目阻塞所有历史记录。
 
-`sync-x` 报告新内容和 `needs_curation`，不替 Agent 编造标签或综述。接着按维护 Skill 整理，运行 `fetch` 和 `build`。预算到期退出码 2 表示仍有待办；登录失效、账号不符、页面变化应检查报告，不能宣称同步完整。列表静止不能证明账户历史完整。定期运行应保留 `raw/sync-state.json` 和 `.archive/sync/`；前者随真源备份，后者用于精确断点恢复，不要每次删进度重来。
+`sync-x` 默认只扫描近期。按来源检查 `recent_observed`、`new_count` 及 `saved`。新增关系可能对应同一原帖。缺口页上的明确动作可入库，整页缺口仍保留。`remaining_recent` 含暂停项，`remaining_ready` 为可继续的近期工作，`remaining_history` 列出历史候选数。退出码 2 表示局部未完成。`needs_curation` 列出全库缺标签项，宿主可按需处理。每日运行不会扩展历史深度。
 
-临时失败下轮自然重试；连续三次未完成（包括预算 partial），或登录失效/提取报错，会标记 `paused` 并保留原因、上下文和断点。新发现始终优先。检查报告后修复问题，再用 `sync-x --resume RUN_ID` 恢复该运行关联的暂停项；其他运行的暂停项不自动解锁。累计滚动预算不会因恢复而重置，调整预算需有具体依据。旧版本的日历冷却字段不再影响调度。
+临时失败在下一次正常扫描续接。连续三次未完成、账号或解析错误、已确认的不可访问页会留下暂停原因。修复后可显式补采具体入口并重新导入。中断时用对应模式的 `--resume RUN_ID` 续接。日常模式扣除原时段已用时间及已尝试的条数，优先完成进行中的详情。保留单帖断点和累计滚动上限。
 
 真实验收覆盖点赞列表与账户匹配、独立转帖列表和转发事件到原帖的解析。转发事件 ID 与原帖 ID 分开保存，同一内容因点赞和转发收录时共享一个入口。Note Tweet 的 `inline_media` 非空布局仍缺真实协议样本，保留明确缺口；X Articles 图文位置已支持。
 

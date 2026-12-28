@@ -24,7 +24,7 @@ description: 增加、更新和维护 Loom of Threads 本地知识库，采集�
 
 1. 用 `check` 输出中的 `pending` 确定待办，用 `watermark --collection likes` 查看近期入口。同一快照复用已取得的检查结果。水位线是近期入口集合，不是“遇到一个 ID 就肯定采完”的证明。
 2. 采集 X 时使用官方 Chrome DevTools CLI/MCP 连接已登录浏览器。通过同步报告确认连接状况。浏览器全局不可用时，同步器停止页面操作，并处理可离线完成的断点。页面编号仅会话内有效。页面异常可用 Computer Use 检查，但原文和媒体应由结构化采集器落盘。
-3. 账户更新先运行 `loom sync-x --max-entries 20 --max-seconds 900`，可用 `--devtools-command node /path/to/chrome-devtools.js` 指定官方 CLI。核对报告中的 discoveries、failures、needs_curation、pending_counts 和 paused；暂停项保留原因。入库仍有缺口而采集队列已空时，核对报告中的原因和现存证据。临时失败下轮再试，连续三次未完成或登录/提取错误会暂停。检查已有证据能否重新 ingest，修复后用 resume 恢复该运行相关项。累计滚动预算不会重置，不删除 checkpoint 或无限提高预算；退出码 2 表示 partial。中断使用 `--resume RUN_ID`；正常下一周期创建新 run，保留 `raw/sync-state.json` 的扫描基线与历史尝试次数，以及 `.archive/sync/` 的抓取断点。不删除待办规避错误。
+3. 按实例维护契约选用已配置的采集入口。通用 CLI 默认只追新，历史补全显式加 `--history`。账户更新可运行 `loom sync-x --max-entries 20 --max-seconds 900`，可用 `--devtools-command node /path/to/chrome-devtools.js` 指定官方 CLI。核对报告中的 discoveries、failures、needs_curation、pending_counts 和 paused；暂停项保留原因。入库仍有缺口而采集队列已空时，核对报告中的原因和现存证据。临时失败下轮再试，连续三次未完成或登录/提取错误会暂停。检查已有证据能否重新 ingest，修复后用 resume 恢复该运行相关项。累计滚动预算不会重置，不删除 checkpoint 或无限提高预算；退出码 2 表示 partial。中断使用 `--resume RUN_ID`；正常下一周期创建新 run，保留 `raw/sync-state.json` 的扫描基线与历史尝试次数，以及 `.archive/sync/` 的抓取断点。不删除待办规避错误。
    对明确的 X 入口也可运行：
    ```sh
    uv run python -m knowledge_archive.adapters.x.capture POST_ID --output .archive/captures/UNIQUE_RUN --max-pages 12 --max-scrolls 6
@@ -38,15 +38,15 @@ description: 增加、更新和维护 Loom of Threads 本地知识库，采集�
    分类不匹配时保留待办并提出建议，不硬塞分类。非 active 必须用 `--note` 解释。复核仍有效时用 `--reviewed-at` 记录带时区时间，不为消除提示而改变 TTL。
 6. 新内容改变结论时，用 `synthesis L2 JSON_FILE` 更新该分类的字符串数组。`[#ENTRY_ID]` 引用同分类入口；区分作者意见、可核实事实、适用条件，不把同源重复帖子当独立证据。
    同轮修改多个入口或分类时，用 `loom curate edits.json` 一次提交。请求含 `labels`（按入口 ID 的标签补丁）、`synthesis`（按分类 ID 的完整字符串数组），可用 `reason` 记录依据。将标准输出保存至本轮工作目录的新回执文件，保留修改前后值。
-7. `fetch` 完成媒体校验，`build` 发布一致版本。生成/校验失败保留旧视图；固定目录发布阶段失败可能留下混合结果，应重新 build 修复，不能宣称已完整发布。已经抓到的原文无需重新采集。`audit --due-only` 输出到期复核项。备份验收或追查历史来源时，用 `verify-evidence` 核对采集包指纹。
+7. 入口提交后可用 `loom search` 查询。自动媒体调用 `fetch --auto`，仅在用户明确要求时用 `fetch --asset ASSET_ID` 拉取延期文件。`build` 先发布检索库，后更新阅读页。无标签进入待整理，未验证的媒体显示占位。Markdown 发布中断可重跑 `build`。`audit --due-only` 列出复核项，按实例规则动态退出日常查询。不要用重复复核旧输入来延长时效。备份验收时用 `verify-evidence` 核对采集包指纹。
 
 ## 修改与删除
 
-新增通过采集/导入；修改通过 label/synthesis 命令。失效或重复使用 label 的 expired/duplicate 状态并写 note，保留证据。删除建议及删除操作交给 knowledge-cleanup：先列出具体条目、理由和关联影响，用户确认后按计划删除。不要把本次同步授权当作删除授权，也不要直接删 raw、媒体或数据库行。
+可用 `add` 录入文字或链接，`edit` 修改本地标题、正文和备注。`label` 和 `synthesis` 修改手工分类和综述。日常移出用 `hide`，撤销用 `restore`。固定保留用 `edit ENTRY_ID --pin`。原始证据和媒体始终保留。真正删除交给 knowledge-cleanup，先预览依赖及引用影响，用户确认后才可执行。
 
 ## 定时运行
 
-调度由宿主提供，默认每轮20条、15分钟采集预算；历史记录按尝试次数轮转，失败不饿死后续记录。预算与覆盖范围不是“全部完成”的证明。运行后完成未分类条目、必要综述更新、fetch/build，并报告新增数量、补全结果和仍有缺口的数量。不要自动发布私有数据到 GitHub，不修改引擎代码，不改账号设置、点赞、转发或关注状态。
+调度由宿主提供，默认每轮20条、15分钟采集预算；历史记录按尝试次数轮转，失败不饿死后续记录。预算与覆盖范围不是“全部完成”的证明。运行后完成未分类条目、必要综述更新、fetch --auto 和 build，并报告新增数量、补全结果和仍有缺口的数量。不要自动发布私有数据到 GitHub，不修改引擎代码，不改账号设置、点赞、转发或关注状态。
 
 遇到需要人工处理的登录、错误账号或页面变化，停止受影响的采集并报告；可继续整理已保存证据。电脑与宿主应用需保持运行，Chrome需可连接且已登录。保留用户已有标签页与共享浏览器daemon；只清理自己创建的资源。Note Tweet内嵌媒体布局若无法定位则保留partial，不猜位置。
 

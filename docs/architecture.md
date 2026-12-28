@@ -22,7 +22,13 @@ Capture observations are saved before later navigation. Checkpoints carry file h
 
 ## Publication
 
-Each build stages Markdown, SQLite and a source manifest in a temporary directory and validates before updating the fixed `view/` directory. Unchanged files are retained; Markdown is updated before SQLite, then obsolete files are removed. There are no symlinks or retained generations. Publication is not atomic across files: an interrupted copy can leave mixed outputs and a subsequent build repairs them. Staging failures leave the previous view intact. Media links point directly to the archive media directory. Published record search indexes each author’s own blocks. The reading view and entry-level full text include direct quotations. The article index and compatibility pages link to canonical record files.
+Mutating commands publish one validated SQLite file via atomic replacement. It includes the source digest. During a write or after a failed index update, `loom search` can query the last committed JSON snapshot through the same SQLite schema in memory. The archive JSON remains authoritative. The read-only record search script warns when the published file is behind.
+
+`catalog` computes visibility at query time. `daily_entries` includes uncategorized, active, pinned and grace-period entries. `daily_records` requires a member, context or direct quotation relationship with a visible entry. A manual hide takes priority over a pin. Expiration uses the last review or publication date. Short-lived entries leave the daily view at 31 days. Tactical entries are flagged at 91 and leave at 105. Hiding or aging never deletes evidence.
+
+The Markdown renderer uses the same views. Mixed or historical citations go to history with links to the correct page. A manifest stores the next time boundary, verified file stamps and generated files. Missing media use placeholders. Ordinary files are installed individually with the manifest last. A subsequent build repairs an interrupted publication. The full media check always verifies file contents.
+
+Local overlays survive source imports. Missing labels and the content-change flag on labeled entries drive incremental curation. Collection-only changes never request a new judgement. The host retains numbered input versions and raw responses. The engine protects existing labels, accepts independent valid items and emits before/after receipts under one writer lock. Automatic summaries cite their owning entry in the renderer. Explicit cross-topic edits still require an atomic validated `curate` request.
 
 ## Extension
 
@@ -32,7 +38,7 @@ The synthetic demo exercises a non-X source without browser access. Source adapt
 
 ## Incremental collection discovery
 
-Discovery verifies the logged-in account, collection route, and explicit viewer action flags. Reposts use the dedicated `/profile/reposts` route; wrapper event IDs and actor identity remain in evidence while the original post ID identifies the captured content. A known-ID overlap is a bounded incremental boundary, not proof of full platform history. Partial scans retain their original baseline and advance replay depth across runs; newly ingested prefixes cannot prematurely become the stop boundary. Capture attempt counts rotate historical work so one unresolved item does not starve the rest. Runtime reports distinguish source gaps from pending semantic curation. Scheduling is a host concern, not an internal daemon.
+Discovery verifies account, route, and explicit viewer actions. A known overlap is a bounded observation. Reposts resolve to the original post. An observed entry can acquire a second relationship using verified list evidence without another detail request. The daily CLI scans both heads and retains uncompleted recent work in the existing attempt ledger. It leaves historical anchors untouched. `sync-x --history` enables bounded historical discovery, using the original historical baselines. On an interrupted daily run the original time and entry caps still apply. The engine resolves a pending import from its recorded before and after digests and stops on a conflict.
 
 ## Reference scope
 
@@ -43,7 +49,7 @@ Capture and ingestion share one reference-scope calculation: author-thread and r
 
 A stale selected observation cannot replace the entry's latest membership, context, coverage or scope. Associated records may still merge by their own observation timestamps and identity/relationship checks. `ignored_stale` refers to the selected entry decision; `merged_records` reports useful record updates. Imported evidence does not automatically clear an older entry's gaps.
 
-Sync records consecutive incomplete attempts and pause reasons in existing attempt state. Temporary failures retry next run. Three consecutive incomplete attempts, authentication failure or extraction errors pause a source for explicit review. Retry scheduling uses the committed entry coverage. An exhausted page queue with a remaining import gap is paused for review. A browser-wide outage leaves per-post retry counts intact for work requiring pages and allows ready checkpoints to be imported offline. New discoveries have priority over active and retried work. Explicit resume only unlocks items associated with that run. There are no calendar delays or code-fingerprint unlocks. Cumulative scroll budgets remain intact.
+Sync records consecutive incomplete attempts and pause reasons in existing attempt state. Temporary failures retry next run. Three consecutive incomplete attempts, authentication failure or extraction errors pause a source for explicit review. Retry scheduling uses the committed entry coverage. An exhausted page queue with a remaining import gap is paused for review. A browser-wide outage leaves per-post retry counts intact for work requiring pages and allows ready checkpoints to be imported offline. A daily resume first finishes its interrupted detail, then prefers fresh discoveries. Explicit history resume can unlock items associated with that history run. There are no calendar delays or code-fingerprint unlocks. Cumulative scroll budgets remain intact.
 
 ## Reviewed removal
 

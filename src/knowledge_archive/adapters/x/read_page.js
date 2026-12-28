@@ -1,4 +1,4 @@
-function readPage() {
+function readPage(allowPartial=false, target=null, account=null) {
   // This function is sent to the official Chrome DevTools MCP. No credentials,
   // network interception, hidden API calls, or browser profile data are read.
   const records = new Map();
@@ -55,7 +55,7 @@ function readPage() {
       reply_to_id: t.in_reply_to_status_id_str ?? null,
       reply_to_author_id: t.in_reply_to_user_id_str ?? null,
       quoted_id: t.quoted_status?.id_str ?? t.quoted_status_id_str ?? null,
-      reposted_id: t.retweeted_status?.id_str ?? null,
+      reposted_id: t.retweeted_status?.id_str ?? t.retweeted_status_id_str ?? null,
       text: typeof text === 'string' ? text : null,
       is_note: typeof note?.text === 'string',
       // Preserve source offsets/styles; rendering is a separate responsibility.
@@ -72,7 +72,15 @@ function readPage() {
     return id;
   }
 
-  const elements = [...document.querySelectorAll('article[data-testid="tweet"]')];
+  const selector = 'a[data-testid="AppTabBar_Profile_Link"], nav a[aria-label="个人资料"], nav a[aria-label="Profile"]';
+  const verified = account && document.querySelector(selector)?.getAttribute('href')?.toLowerCase() === '/' + account.toLowerCase();
+  const ids = el => [...new Set([...el.querySelectorAll('a[href]')].filter(a =>
+    a.closest('article') === el && a.origin === location.origin
+  ).map(a => /^\/[A-Za-z0-9_]{1,15}\/status\/(\d+)(?:\/(?:analytics|photo\/\d+|video\/\d+|quotes))?\/?$/.exec(a.pathname)?.[1]).filter(Boolean))];
+  const elements = account
+    ? (verified ? [...document.querySelectorAll('article[data-testid="tweet"], main article')].filter(el =>
+        !el.parentElement.closest('article') && (el.matches('article[data-testid="tweet"]') || ids(el).length)) : [])
+    : [...document.querySelectorAll('article[data-testid="tweet"]')];
   for (const el of elements) {
     const key = Object.keys(el).find(k => k.startsWith('__reactFiber$'));
     let fiber = key ? el[key] : null;
@@ -80,17 +88,33 @@ function readPage() {
     for (let depth = 0; depth < 64 && fiber; depth++, fiber = fiber.return) {
       if (fiber.memoizedProps?.tweet?.id_str) { tweet = fiber.memoizedProps.tweet; break; }
     }
+    const relayIssues = [];
+    if (!tweet && verified) {
+      try { tweet = relayPost(el, (...args) => relayIssues.push(args)); } catch { /* Unresolved below. */ }
+    }
     if (!tweet) {
-      issue('unresolved_tweet_element', null, 'Visible tweet element has no supported React data.');
+      const candidates = verified && ids(el);
+      for (const candidate of candidates?.length ? candidates : [null]) issue('unresolved_tweet_element', candidate, 'Visible tweet element has no supported React data.');
       continue;
     }
     const id = extract(tweet, true);
+    for (const args of relayIssues) issue(...args);
     if (id) visibleIds.push(id);
   }
+  if (allowPartial && verified && !visibleIds.includes(target)) {
+    const partialIssues = [];
+    const partial = visiblePost(document, location, target, account, selector, (...args) => partialIssues.push(args));
+    if (partial) {
+      visibleIds.push(extract(partial, true));
+      for (const args of partialIssues) issue(...args);
+    }
+  }
   const loginRequired = /\/i\/flow\/login/.test(location.pathname) || !!document.querySelector('input[autocomplete="username"]');
+  const unavailable = verified && elements.length === 0 &&
+    /^(?:未找到页面|Page not found)(?:\n|$)/i.test(document.querySelector('main')?.innerText?.trim() || '');
   return {
     schema_version: 1, observed_at: new Date().toISOString(), page_url: location.href,
-    page_state: loginRequired ? 'login_required' : visibleIds.length ? 'content' : 'unresolved',
+    page_state: loginRequired ? 'login_required' : visibleIds.length ? 'content' : unavailable ? 'unavailable' : 'unresolved',
     visible_ids: visibleIds, records: [...records.values()], issues,
     coverage: {tweet_elements: elements.length, extracted_elements: visibleIds.length},
   };

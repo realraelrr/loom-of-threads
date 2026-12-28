@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from .capture import CaptureError, ChromeDevTools, capture_thread
 from .discover import OVERLAP, discover
 from .ingest import ingest
-from ...core.model import pending, validate
+from ...core.model import pending, validate, timestamp
 from ...core.store import atomic_json, digest, load_json, utcnow
 
 
@@ -34,7 +34,10 @@ def _failure_state(report, previous, result=None):
         report["status"] == "observed" or report.get("pending_page_ids") == []
     )
     login = "login" in error.lower() or "login_required" in reasons
-    if login:
+    unavailable = any(f.get("state") == "unavailable" for f in failures)
+    if unavailable:
+        reason = "source_unavailable"
+    elif login:
         reason = "login_required"
     elif issues:
         reason = "extraction_issues"
@@ -48,7 +51,7 @@ def _failure_state(report, previous, result=None):
         "failure_details": issues or failures or gaps or visits,
         "consecutive_failures": consecutive,
         "paused": bool(
-            login or issues or exhausted or report.get("parse_error")
+            unavailable or login or issues or exhausted or report.get("parse_error")
             or "progress_recompute_failed" in reasons or consecutive >= 3
         ),
     }
@@ -65,7 +68,11 @@ def _capture_entry(
         if report is None or report.get("stop_reason") == "browser_unavailable":
             return report, None, None
         if report["status"] in ("observed", "partial"):
-            result = ingest(store, directory, collections, before_commit=before_commit)
+            def mark(imported, before, after):
+                outcome = {"status": imported["capture_state"], **_failure_state(report, previous, imported)}
+                before_commit(imported, before, after, outcome)
+
+            result = ingest(store, directory, collections, before_commit=mark)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.TimeoutExpired) as error:
         report = {
             **report,
@@ -89,6 +96,7 @@ def sync(
     max_total_scrolls=80,
     resume=None,
     run_id=None,
+    recent_only=False,
 ):
     started = time.monotonic()
     if (
@@ -124,6 +132,7 @@ def sync(
             raise RuntimeError("Another account sync is running") from None
         deadline = None
         if isinstance(client, ChromeDevTools):
+            original_profile, client.profile = client.profile, profile
             deadline = client.deadline
             client.deadline = started + max_seconds
         try:
@@ -142,9 +151,11 @@ def sync(
                 resume,
                 run_id,
                 started,
+                recent_only,
             )
         finally:
             if isinstance(client, ChromeDevTools):
+                client.profile = original_profile
                 client.deadline = deadline
             fcntl.flock(lock, fcntl.LOCK_UN)
 
@@ -182,7 +193,7 @@ def _capture_candidates(data, state, collections):
         record = data["records"][entry["record_id"]]
         if (record["source"] == "x" and entry["capture_state"] != "observed"
                 and record["source_id"] not in deleted):
-            cols = [c for c in entry["collections"] if c in collections]
+            cols = [c for c in entry["collections"] if c in collections or c == "manual"]
             if cols:
                 candidates[record["source_id"]] = list(
                     dict.fromkeys(
@@ -190,6 +201,33 @@ def _capture_candidates(data, state, collections):
                     )
                 )
     return candidates, reconciled_requests
+
+
+def _link_collections(store, discoveries):
+    """A verified list is sufficient proof of a second collection, never of content."""
+    links = {}
+    for collection, result in discoveries.items():
+        if result.get("recent_reliable"):
+            for tid in result.get("recent_ids", []):
+                links.setdefault(tid, {})[collection] = result["path"]
+    if not links:
+        return []
+    updated = []
+    with store.writer():
+        data, expected = store.snapshot()
+        for entry in data["entries"].values():
+            record = data["records"][entry["record_id"]]
+            if record["source"] != "x" or entry["capture_state"] != "observed":
+                continue
+            for collection, path in links.get(record["source_id"], {}).items():
+                if collection not in entry["collections"]:
+                    entry["collections"].append(collection)
+                    entry.setdefault("collection_evidence", {})[collection] = path
+                    updated.append(record["source_id"])
+        if updated:
+            validate(data, store)
+            store.save(data, expected)
+    return updated
 
 
 def _archived_recent_ids(store, profile, collection, reachable, scan_scrolls):
@@ -263,8 +301,8 @@ def _advance_discovery(scan, continue_history=None):
 
 
 def _discover_collections(
-    store, client, profile, collections, state, state_path, run, run_path,
-    run_id, started, max_seconds, scan_scrolls,
+    store, client, profile, collections, state, state_path, run,
+    run_id, started, max_seconds, scan_scrolls, recent_only, checkpoint,
 ):
     def enqueue(collection, ids, known):
         for tid in ids:
@@ -277,10 +315,16 @@ def _discover_collections(
     def accept_head(collection, report, known, reachable, baseline, *, finished=False):
         head = report.get("recent_ids", [])
         recent = set(head)
-        new = recent - reachable
-        enqueue(collection, head, known)
-        # Give an already queued head relation priority over older backfill too.
-        fresh.update(recent - known)
+        # In a head-only run every accepted frame is recent. An unreadable
+        # neighbour invalidates overlap, never another row's explicit action.
+        selected = (report["ids"] if recent_only and report["status"] in ("observed", "partial")
+                    else head)
+        new = set(selected) - reachable
+        enqueue(collection, selected, known)
+        fresh.update(set(selected) - known)
+        if recent_only:
+            for tid in set(selected) - known:
+                state["attempts"].setdefault(tid, {})["recent"] = True
         # A clean, disconnected head can seed next round's comparison while
         # this round still reports the gap. The historical scan keeps its own
         # old anchors. Publish the queued relationships with the new baseline.
@@ -288,10 +332,10 @@ def _discover_collections(
         clean_end = (
             finished and not report.get("failures") and not report.get("browser_error")
             and report["stop_reason"] in (
-                "known_overlap", "scroll_budget", "time_budget", "stalled_viewport",
+                "known_overlap", "scroll_budget", "time_budget", "stalled_viewport", "history_deferred",
             )
         )
-        if report.get("recent_reliable") and (
+        if report.get("recent_reliable") and (not recent_only or not report.get("failures")) and (
             connected or (clean_end and (len(recent) >= OVERLAP or len(baseline) < OVERLAP))
         ):
             previous = sorted(baseline) if connected or len(baseline) < OVERLAP else []
@@ -301,11 +345,12 @@ def _discover_collections(
 
     def accept(collection, report, known, reachable, baseline, scan, output):
         new_count = accept_head(collection, report, known, reachable, baseline, finished=True)
-        enqueue(collection, report["ids"], known)
-        if report["status"] == "observed":
-            scans.pop(collection)
-        else:
-            scan["depth"] = max(scan["depth"], len(report.get("observation_files", [])) - 1)
+        if not recent_only:
+            enqueue(collection, report["ids"], known)
+            if report["status"] == "observed":
+                scans.pop(collection)
+            else:
+                scan["depth"] = max(scan["depth"], len(report.get("observation_files", [])) - 1)
         atomic_json(state_path, state)
         result = {
             "status": report["status"],
@@ -316,6 +361,9 @@ def _discover_collections(
             "recent_count": len(report.get("recent_ids", [])),
             "recent_reliable": report.get("recent_reliable", False),
             "new_count": new_count,
+            "history_depth": scans.get(collection, {}).get("depth", 0),
+            "history_deferred": recent_only,
+            "recent_ids": report.get("recent_ids", []),
         }
         updates[collection] = run["discoveries"][collection] = result
         stop = None
@@ -332,7 +380,7 @@ def _discover_collections(
         if report.get("browser_error") and stop != "browser_unavailable":
             run["failures"].append({"collection": collection, "error": report["browser_error"]})
             stop = stop or "browser_unavailable"
-        atomic_json(run_path, run)
+        checkpoint()
         return stop
 
     fresh, updates, waiting = set(), {}, []
@@ -344,7 +392,8 @@ def _discover_collections(
     evidence.mkdir(parents=True, exist_ok=True)
     with ExitStack() as opened:
         for collection in collections:
-            if run["discoveries"].get(collection, {}).get("status") == "observed":
+            saved = run["discoveries"].get(collection, {})
+            if saved.get("status") == "observed" or (recent_only and saved.get("recent_observed")):
                 continue
             remaining = int(max_seconds - (time.monotonic() - started))
             if remaining < 1:
@@ -371,7 +420,8 @@ def _discover_collections(
                     _archived_recent_ids(store, profile, collection, reachable, scan_scrolls)
                 )
             baseline = set(baselines[collection]) & reachable
-            scan = scans.setdefault(collection, {"known_ids": sorted(known), "depth": 0})
+            scan = ({"known_ids": [], "depth": 0} if recent_only else
+                    scans.setdefault(collection, {"known_ids": sorted(known), "depth": 0}))
             atomic_json(state_path, state)
             output = evidence / (collection + "-" + uuid.uuid4().hex)
             discovery = discover(
@@ -389,6 +439,8 @@ def _discover_collections(
                 opened.callback(discovery.close)
                 finished, report = _advance_discovery(discovery)
             args = (known, reachable, baseline, scan, output)
+            if not finished and recent_only:
+                finished, report = _advance_discovery(discovery, False)
             if not finished:
                 accept_head(collection, report, known, reachable, baseline)
                 waiting.append((collection, discovery, args))
@@ -437,6 +489,36 @@ def _recover_import(store, run):
     return marker if committed else None
 
 
+def _settle_import(store, run, state, state_path):
+    committed = _recover_import(store, run)
+    if committed and (tid := run.pop("active", None)):
+        if tid not in run["processed"]:
+            run["processed"].append(tid)
+        if committed.get("attempt"):
+            state["attempts"].setdefault(tid, {}).update(committed["attempt"])
+            atomic_json(state_path, state)
+
+
+def settle_interrupted(store, run_id):
+    """Resolve a commit before unrelated writers proceed, even with no browser."""
+    if not re.fullmatch(r"[a-f0-9]{32}", run_id):
+        raise ValueError("Invalid sync run ID")
+    runtime = store.runtime / "sync"
+    journal = runtime / run_id / "run.json"
+    if not journal.is_file():
+        return
+    if not journal.resolve().is_relative_to(store.root):
+        raise ValueError("Sync journal escapes archive root")
+    with (runtime / "writer.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        run = load_json(journal)
+        if run.get("pending_import"):
+            state_path = store.root / "raw/sync-state.json"
+            with store.writer():
+                _settle_import(store, run, load_json(state_path), state_path)
+                atomic_json(journal, run)
+
+
 def _run(
     store,
     client,
@@ -452,6 +534,7 @@ def _run(
     resume,
     run_id,
     started,
+    recent_only,
 ):
     state_path = store.root / "raw/sync-state.json"
     if not state_path.resolve().is_relative_to(store.root):
@@ -476,6 +559,7 @@ def _run(
         if (
             run["profile"].lower() != profile.lower()
             or run["collections"] != collections
+            or run.get("recent_only", recent_only) != recent_only
         ):
             raise ValueError("Source configuration changed since this run")
     else:
@@ -485,6 +569,8 @@ def _run(
             "profile": profile,
             "collections": collections,
             "started_at": utcnow(),
+            "recent_only": recent_only,
+            "budget": {"entries": max_entries, "seconds": max_seconds},
             "discoveries": {},
             "processed": [],
             "failures": [],
@@ -494,16 +580,38 @@ def _run(
     if not folder.resolve().is_relative_to(runtime.resolve()):
         raise ValueError("Sync run directory escapes runtime")
     run_path = folder / "run.json"
-    _recover_import(store, run)
-    atomic_json(run_path, run)
+    # A reported manual history run may be continued with a fresh allowance.
+    # An interrupted daily slot shares one allowance across all invocations.
+    billed = run.get("elapsed_seconds", 0) if recent_only else 0
+    if recent_only and resume:
+        budget = run.get("budget", {"entries": max_entries, "seconds": max_seconds})
+        # A process kill can bypass finally. Never extend a timed slot past its
+        # original wall-clock window, even while a page request was in flight.
+        if run.get("started_at"):
+            elapsed = time.time() - timestamp(run["started_at"]).timestamp()
+            billed = min(budget["seconds"], max(billed, elapsed))
+        max_seconds = min(max_seconds, budget["seconds"] - billed)
+        if isinstance(client, ChromeDevTools):
+            client.deadline = started + max_seconds
+    _settle_import(store, run, state, state_path)
+    attempted = set(run["processed"]) | {f["id"] for f in run["failures"] if "id" in f}
+    if recent_only and resume:
+        max_entries = min(max_entries, budget["entries"] - len(attempted))
 
-    def before_commit(imported, before, after):
+    def checkpoint():
+        run["elapsed_seconds"] = round(billed + time.monotonic() - started, 3)
+        atomic_json(run_path, run)
+
+    checkpoint()
+
+    def before_commit(imported, before, after, outcome):
         run["pending_import"] = {
             "archive_sha256": after,
             "before_archive_sha256": before,
             **_change_receipt(imported),
+            "attempt": outcome,
         }
-        atomic_json(run_path, run)
+        checkpoint()
     attempts_this_run = 0
     reconciled_requests = 0
     previous_failures = len(run["failures"])
@@ -516,24 +624,38 @@ def _run(
     stopped = None
     discovery_updates = {}
     changes = {"curation_entry_ids": [], "new_asset_ids": [], "archive_changed": False}
+    linked = []
+    recent = {tid for ids in state.get("recent", {}).values() for tid in ids if tid in state["pending"]}
+    if recent_only:
+        for tid in recent:
+            state["attempts"].setdefault(tid, {})["recent"] = True
     try:
         stopped, fresh, discovery_updates = _discover_collections(
-            store, client, profile, collections, state, state_path, run, run_path,
-            run_id, started, max_seconds, scan_scrolls,
+            store, client, profile, collections, state, state_path, run,
+            run_id, started, max_seconds, scan_scrolls, recent_only, checkpoint,
         )
         if stopped in (None, "browser_unavailable"):
+            if recent_only:
+                linked = _link_collections(store, run["discoveries"])
+                if linked:
+                    run["archive_changed"] = changes["archive_changed"] = True
             candidates, reconciled_requests = _capture_candidates(store.load(), state, collections)
+            if recent_only:
+                candidates = {tid: cols for tid, cols in candidates.items()
+                              if state["attempts"].get(tid, {}).get("recent") or "manual" in cols}
             if reconciled_requests:
                 atomic_json(state_path, state)
                 run["reconciled_requests"] = (
                     run.get("reconciled_requests", 0) + reconciled_requests
                 )
-            # Fresh discoveries always precede interrupted work and retries.
+            # An interrupted daily attempt already owns one place in the budget.
+            # Continue its checkpoint first, then prefer fresh discoveries.
             queue = sorted(
                 candidates,
                 key=lambda tid: (
+                    recent_only and resume is not None and tid != run.get("active"),
                     tid not in fresh,
-                    not (tid in state["pending"] and tid not in state["attempts"]),
+                    not (tid in state["pending"] and not state["attempts"].get(tid, {}).get("count")),
                     tid != run.get("active"),
                     not (resume is not None and tid in {
                         f.get("id") for f in run["failures"]
@@ -543,10 +665,12 @@ def _run(
                 ),
             )
             for tid in queue:
+                if recent_only and tid in attempted:
+                    continue
                 original = state["attempts"].get(tid)
                 previous = original or {}
                 if previous.get("paused"):
-                    if tid not in resumed_ids:
+                    if recent_only or tid not in resumed_ids:
                         continue
                     previous = {**previous, "consecutive_failures": 0}
                 remaining = int(max_seconds - (time.monotonic() - started))
@@ -576,11 +700,13 @@ def _run(
                     "capture": str(capture_dir.relative_to(store.root)),
                     "status": "interrupted",
                 }
+                if previous.get("recent"):
+                    attempt["recent"] = True
                 if not offline:
                     state["attempts"][tid] = attempt
                     atomic_json(state_path, state)
                     run["active"] = tid
-                    atomic_json(run_path, run)
+                    checkpoint()
                 report, outcome, imported = _capture_entry(
                     store, None if offline else client, tid, capture_dir, candidates[tid], previous,
                     before_commit=before_commit, resume=can_resume, max_pages=max_pages, max_scrolls=max_scrolls,
@@ -601,9 +727,11 @@ def _run(
                         state["attempts"].pop(tid, None)
                     run.pop("active", None)
                     atomic_json(state_path, state)
-                    atomic_json(run_path, run)
+                    checkpoint()
                     continue
                 attempt.update(outcome)
+                if attempt["status"] == "observed":
+                    attempt.pop("recent", None)
                 if imported is not None:
                     receipt = _change_receipt(imported)
                     _merge_receipt(changes, receipt)
@@ -628,7 +756,7 @@ def _run(
                 attempts_this_run += 1
                 state["attempts"][tid] = attempt
                 run.pop("active", None)
-                atomic_json(run_path, run)
+                checkpoint()
                 atomic_json(state_path, state)
                 if stopped and stopped != "browser_unavailable":
                     break
@@ -647,8 +775,20 @@ def _run(
         atomic_json(state_path, state)
         run["stop_reason"] = stopped or "queue_processed"
         run["updated_at"] = utcnow()
-        atomic_json(run_path, run)
-    outstanding = pending(store.load())
+        checkpoint()
+    current = store.load()
+    outstanding = pending(current)
+    outstanding_ids, _ = _capture_candidates(current, state, collections)
+    recent_left = {tid for tid, cols in outstanding_ids.items()
+                   if state["attempts"].get(tid, {}).get("recent") or "manual" in cols}
+    if recent_only:
+        for name, scan in run["discoveries"].items():
+            ids = set(scan.get("recent_ids", []))
+            saved = {current["records"][e["record_id"]]["source_id"] for e in current["entries"].values()
+                     if name in e["collections"] and current["records"][e["record_id"]]["source"] == "x"}
+            scan["saved"] = len(saved & ids)
+            scan["remaining"] = len(ids & recent_left)
+            scan["paused"] = sum(bool(state["attempts"].get(i, {}).get("paused")) for i in ids & recent_left)
     paused = [
         {"id": tid, **{key: attempt[key] for key in (
             "failure_reason", "failure_details", "consecutive_failures"
@@ -670,10 +810,10 @@ def _run(
     ]
     partial = bool(
         stopped
-        or state["pending"]
-        or outstanding["need_capture"]
         or active_failures
-        or any(d["status"] != "observed" for d in run["discoveries"].values())
+        or (recent_left or any(not run["discoveries"].get(c, {}).get("recent_observed") for c in collections)
+            if recent_only else state["pending"] or outstanding["need_capture"]
+            or any(d["status"] != "observed" for d in run["discoveries"].values()))
     )
     summary = {
         "run_id": run_id,
@@ -682,9 +822,14 @@ def _run(
         "stop_reason": run["stop_reason"],
         "processed_this_invocation": attempts_this_run,
         "processed_total": len(run["processed"]),
+        "elapsed_seconds": run["elapsed_seconds"],
+        "linked_without_capture": linked,
+        "remaining_recent": len(recent_left),
+        "remaining_history": len(outstanding_ids.keys() - recent_left),
         "discoveries": run["discoveries"],
         "failures": active_failures,
         "paused": paused,
+        "remaining_ready": len(recent_left - {item["id"] for item in paused}),
         "pending_discovered": len(state["pending"]),
         "reconciled_requests": reconciled_requests,
         "pending_counts": {k: len(v) for k, v in outstanding.items()},

@@ -4,12 +4,15 @@ import argparse
 from datetime import datetime, timezone
 import json
 import sys
+import sqlite3
 from pathlib import Path
 from .core.store import Store, atomic_json, load_json
 from .core.curation import curate
 from .core.model import validate, pending, timestamp
 from .core.build import build
-from .core.assets import fetch_assets, verify_asset
+from .core.assets import fetch, verify_asset
+from .core.entries import add, edit
+from .core.index import deadlines, ensure_index, search
 
 
 def archive_pending(store, data):
@@ -22,6 +25,30 @@ def archive_pending(store, data):
 
 def execute(args):
     store = Store(args.root)
+    result = _execute(store, args)
+    if args.command in {"cleanup-apply", "ingest-x", "sync-x", "add", "edit", "hide", "restore",
+                        "label", "synthesis", "curate", "fetch", "migrate-x"}:
+        try:
+            ensure_index(store)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            result.update(status="partial", index_error=str(exc))
+    return result
+
+
+def _execute(store, args):
+    if args.command == "search":
+        if not 1 <= args.limit <= 100 or any(not term.strip() for term in args.keywords):
+            raise ValueError("Use nonempty keywords and a limit between 1 and 100")
+        return search(store, args)
+    if args.command == "add":
+        from .adapters.x.ingest import post_identity
+
+        return add(store, args.text, args.title, args.url, identity=post_identity(args.url))
+    if args.command in {"hide", "restore"}:
+        return edit(store, args.id, {"hidden": args.command == "hide"})
+    if args.command == "edit":
+        return edit(store, args.id, {key: val for key, val in vars(args).items()
+                                     if key in ("title", "body", "note", "pinned") and val is not None})
     if args.command == "cleanup-preview":
         from .core.cleanup import preview
 
@@ -52,6 +79,7 @@ def execute(args):
             max_total_scrolls=args.max_total_scrolls,
             resume=args.resume,
             run_id=args.run_id,
+            recent_only=not args.history,
         )
     if args.command == "migrate-x":
         from .adapters.x.migrate import migrate
@@ -68,12 +96,7 @@ def execute(args):
     if args.command == "build":
         return build(store)
     if args.command == "fetch":
-        with store.writer():
-            data, expected = store.snapshot()
-            validate(data, store)
-            failures = fetch_assets(store, data, store.config())
-            store.save(data, expected)
-            return {"failures": failures, "status": "partial" if failures else "ok"}
+        return fetch(store, automatic=args.auto, only=set(args.asset) if args.asset else None)
     if args.command == "curate":
         return curate(store, load_json(args.request))
     if args.command == "label":
@@ -126,18 +149,12 @@ def execute(args):
         due = []
         for eid, e in data["entries"].items():
             lab = e.get("label")
-            if (
-                not lab
-                or lab["status"] != "active"
-                or lab["ttl"] not in ("ephemeral", "tactical")
-            ):
-                continue
-            start = (
-                lab.get("reviewed_at") or data["records"][e["record_id"]]["created_at"]
-            )
-            age = (now - timestamp(start)).days
-            if age > {"ephemeral": 30, "tactical": 90}[lab["ttl"]]:
-                due.append({"id": eid, "age_days": age, "ttl": lab["ttl"]})
+            record = data["records"][e["record_id"]]
+            review, retire = deadlines(lab, record)
+            if review is not None and now.timestamp() >= review:
+                start = lab.get("reviewed_at") or record["created_at"]
+                due.append({"id": eid, "age_days": (now - timestamp(start)).days, "ttl": lab["ttl"],
+                            "retirement_due": now.timestamp() >= retire})
         if args.due_only:
             return {"due": due}
         return {"due": due, "pending": archive_pending(store, data)}
@@ -148,7 +165,27 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path.cwd())
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ["check", "pending", "build", "fetch", "migrate-x"]:
+    p = sub.add_parser("search", help="Find visible entries in the current archive")
+    p.add_argument("keywords", nargs="*")
+    for field in ("id", "l2", "author", "collection", "visibility"):
+        p.add_argument("--" + field)
+    p.add_argument("--all", action="store_true", help="Include hidden, retired and inactive entries")
+    p.add_argument("--limit", type=int, default=20)
+    p = sub.add_parser("add", help="Save local text or a URL")
+    p.add_argument("text", nargs="?", default="")
+    p.add_argument("--title", default="")
+    p.add_argument("--url")
+    p = sub.add_parser("edit", help="Edit local content, never imported evidence")
+    p.add_argument("id")
+    for field in ("title", "body", "note"):
+        p.add_argument("--" + field)
+    p.add_argument("--pin", action=argparse.BooleanOptionalAction, dest="pinned")
+    for name in ("hide", "restore"):
+        sub.add_parser(name).add_argument("id")
+    p = sub.add_parser("fetch")
+    p.add_argument("--asset", action="append", help="Fetch only these asset IDs")
+    p.add_argument("--auto", action="store_true", help="Respect automatic media budget")
+    for name in ["check", "pending", "build", "migrate-x"]:
         sub.add_parser(name)
     p = sub.add_parser("audit")
     p.add_argument("--due-only", action="store_true", help="Only list due labels and skip media verification")
@@ -161,6 +198,7 @@ def main(argv=None):
     p = sub.add_parser("cleanup-apply", help="Apply a cleanup request after human confirmation")
     p.add_argument("request", type=Path)
     p = sub.add_parser("sync-x")
+    p.add_argument("--history", action="store_true", help="Include independent history and coverage work")
     p.add_argument("--max-entries", type=int, default=20)
     p.add_argument("--max-seconds", type=int, default=900)
     p.add_argument("--max-pages", type=int, default=8)
@@ -190,7 +228,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         result = execute(args)
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error) as error:
         print(json.dumps({"error": str(error)}, ensure_ascii=False), file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=False, indent=2))

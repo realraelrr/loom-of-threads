@@ -57,6 +57,7 @@ def decode_evaluation(result: dict) -> dict:
 class ChromeDevTools:
     def __init__(self, command: list[str]):
         self.command = command
+        self.profile = None
         self.calls = 0
         self.response_bytes = 0
         self.deadline = None
@@ -134,9 +135,10 @@ class ChromeDevTools:
 
 
 def reader_script(
-    target_id: str, scroll: bool = False, token: str | None = None
+    target_id: str, scroll: bool = False, token: str | None = None, *, profile=None
 ) -> str:
-    reader = files(__package__).joinpath("read_page.js").read_text(encoding="utf-8")
+    reader = "\n".join(files(__package__).joinpath(name).read_text(encoding="utf-8")
+                       for name in ("relay_post.js", "visible_post.js", "read_page.js"))
     guard = (
         ""
         if token is None
@@ -147,23 +149,24 @@ def reader_script(
     return (
         "async () => {"
         + guard
-        + " const read = ("
-        + reader
-        + "); const target = "
-        + json.dumps(target_id)
-        + ";"
+        + reader + "\nconst target=" + json.dumps(target_id)
+        + "; const read = partial => readPage(partial,target," + json.dumps(profile) + ");"
         + (
             "const before=read().visible_ids.join(',');"
             "const labels=/^(Show more replies|Show additional replies|显示更多回复|显示其他回复)$/i;"
             "const button=[...document.querySelectorAll('main [role=button]')].find(e=>labels.test(e.innerText.trim())&&e.getClientRects().length);"
             "if(button)button.click();else window.scrollBy(0,window.innerHeight*0.75);"
-            "const deadline=Date.now()+2000; let result; do { await new Promise(r=>setTimeout(r,250));"
-            "result=read(); if(result.visible_ids.join(',')!==before||result.page_state==='login_required')break;"
-            "}while(Date.now()<deadline); result.expanded_reply_control=!!button; return result;}"
+            "const deadline=Date.now()+4500; let result; do { await new Promise(r=>setTimeout(r,250));"
+            "result=read(); if(result.page_state==='login_required'||(result.visible_ids.length && "
+            "!result.issues.some(i=>i.code==='unresolved_tweet_element'&&i.record_id===target)"
+            "&&result.visible_ids.join(',')!==before))break;"
+            "}while(Date.now()<deadline); if(!result.visible_ids.length && result.page_state!=='login_required')result=read(true);"
+            "result.expanded_reply_control=!!button; return result;}"
             if scroll
             else "const deadline=Date.now()+10000; let result; do { result=read();"
             "if(result.visible_ids.includes(target)||result.page_state==='login_required')break;"
-            "await new Promise(r=>setTimeout(r,250));}while(Date.now()<deadline); return result;}"
+            "await new Promise(r=>setTimeout(r,250));}while(Date.now()<deadline);"
+            "if(!result.visible_ids.includes(target)&&result.page_state!=='login_required')result=read(true);return result;}"
         )
     )
 
@@ -375,7 +378,7 @@ def _capture_locked(
                     stop_reason = "time_budget"
                     break
                 obs = client.evaluate(
-                    page_id, reader_script(target, scroll=step > 0, token=token)
+                    page_id, reader_script(target, scroll=step > 0, token=token, profile=getattr(client, "profile", None))
                 )
                 name = "observation-" + uuid.uuid4().hex + ".json"
                 atomic_json(output / name, obs)

@@ -1,13 +1,43 @@
 function readCollection(profile, collection) {
   const login = /\/i\/flow\/login/.test(location.pathname) || !!document.querySelector('input[autocomplete="username"]');
-  const accountPath = document.querySelector('a[data-testid="AppTabBar_Profile_Link"]')?.getAttribute('href');
+  const accountPath = document.querySelector('a[data-testid="AppTabBar_Profile_Link"], nav a[aria-label="个人资料"], nav a[aria-label="Profile"]')?.getAttribute('href');
   const account = accountPath?.replace(/^\//, '').replace(/\/$/, '') ?? null;
   const expected = profile.toLowerCase();
   const pathname = location.pathname.replace(/\/$/, '').toLowerCase();
   const route = location.hostname === 'x.com' && (collection === 'likes'
     ? [ '/' + expected + '/likes', '/i/history/likes' ].includes(pathname)
     : collection === 'reposts' && pathname === '/' + expected + '/reposts');
+  // X history and repost lists expose viewer actions as pressed buttons.
+  // Only the outer permalink identifies this row. Quoted links are unrelated.
+  function currentRows(root, collection, issues) {
+    const rows = [];
+    if (root.querySelector('article[data-testid="tweet"]')) return rows;
+    for (const el of root.querySelectorAll('main section li > [role="article"]')) {
+      const href = el.querySelector(':scope > a[href*="/status/"]')?.getAttribute('href');
+      const match = /^\/([a-zA-Z0-9_]{1,15})\/status\/(\d+)\/?$/.exec(href || '');
+      if (!match) { issues.push('unresolved_permalink'); continue; }
+      const controls = [...el.querySelectorAll('button[aria-pressed]')]
+        .filter(b => b.closest('[role="article"]') === el);
+      function flagFor(pattern) {
+        const buttons = controls.filter(b => pattern.test(b.getAttribute('aria-label') || ''));
+        if (buttons.length !== 1) return null;
+        const state = buttons[0].getAttribute('aria-pressed');
+        return state === 'true' ? true : state === 'false' ? false : null;
+      }
+      const favorited = flagFor(/(?:。|^)(?:已)?点赞$|(?:^|[. ])(?:Like|Liked|Unlike)$/i);
+      const retweeted = flagFor(/(?:。|^)(?:已)?转帖$|(?:^|[. ])(?:Repost|Reposted|Undo repost)$/i);
+      const flag = collection === 'likes' ? favorited : retweeted;
+      if (flag === null) { issues.push('unresolved_viewer_action'); continue; }
+      rows.push({id: match[2], event_id: null, actor_id: null, actor_handle: null,
+        author_id: null, author_handle: match[1], favorited, retweeted,
+        promoted: null, selected: flag === true, social_context_present: null});
+    }
+    return rows;
+  }
   const rows = [], issues = [];
+  if (route && account?.toLowerCase() === expected && !login) {
+    rows.push(...currentRows(document, collection, issues));
+  }
   for (const el of document.querySelectorAll('[data-testid="primaryColumn"] section[role="region"] article[data-testid="tweet"]')) {
     let fiber = el[Object.keys(el).find(k => k.startsWith('__reactFiber$'))];
     let props;

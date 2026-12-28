@@ -135,9 +135,17 @@ class EngineTests(unittest.TestCase):
         before = doc.stat().st_mtime_ns
         obsolete = view / "records/obsolete.md"
         obsolete.write_text("old output")
+        manifest = view / "manifest.json"
+        generated = json.loads(manifest.read_text())
+        from knowledge_archive.core.store import digest
+        generated["files"]["records/obsolete.md"] = digest(obsolete)
+        manifest.write_text(json.dumps(generated))
+        personal = view / "records/unrelated.md"
+        personal.write_text("not a generated file")
         build(self.store)
         self.assertEqual(doc.stat().st_mtime_ns, before)
         self.assertFalse(obsolete.exists())
+        self.assertTrue(personal.exists())
         self.assertFalse((self.store.runtime / "builds").exists())
         self.assertFalse(any(p.is_symlink() for p in view.rglob("*")))
 
@@ -225,15 +233,17 @@ class EngineTests(unittest.TestCase):
             '👉 <a href="https://example.com">link</a>',
         )
 
-    def test_unverified_media_blocks_publication(self):
+    def test_unverified_media_has_no_local_link_and_does_not_block_text(self):
         key = asset(self.data["assets"], "https://example.com/a.jpg", "image")
         self.data["records"]["demo:100"]["blocks"].append(
             {"kind": "image", "asset": key}
         )
         self.store.save(self.data)
-        with self.assertRaisesRegex(ValueError, "Unverified"):
-            build(self.store)
-        self.assertFalse((self.root / "view").exists())
+        self.assertEqual(build(self.store)["unavailable"], {key: "missing"})
+        page = next((self.root / "view/records").glob("*.md")).read_text()
+        self.assertIn("https://example.com/a.jpg", page)
+        self.assertNotIn("../../media/", page)
+        self.assertTrue((self.root / "view/archive.db").is_file())
 
 
 if __name__ == "__main__":
